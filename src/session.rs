@@ -142,10 +142,6 @@ impl SessionWriter {
         Ok(writer)
     }
 
-    pub(crate) fn path(&self) -> &Path {
-        &self.final_path
-    }
-
     pub(crate) fn write_metadata(&mut self, key: &str, value: &str) -> Result<(), SessionIoError> {
         if key.len() > 256 || value.len() > MAX_SESSION_METADATA_TEXT_BYTES {
             return Err(SessionIoError::new(

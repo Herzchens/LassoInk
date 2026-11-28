@@ -883,8 +883,8 @@ impl CorrectionSession {
         self.editor.cancel_preedit()
     }
 
-    /// Ordinary focus loss preserves committed draft text; the platform UI
-    /// may discard only the transient IME composition when it loses focus.
+    /// Ordinary focus loss preserves both draft text and transient IME
+    /// composition so the UI can require an explicit commit or discard.
     pub(crate) fn on_focus_lost(&mut self) {}
 
     pub(crate) fn undo(&mut self) -> bool {
@@ -1557,6 +1557,28 @@ mod tests {
         editor.update_preedit("draft").unwrap();
         assert!(editor.cancel_preedit());
         assert_eq!(editor.text(), "eX");
+    }
+
+    #[test]
+    fn correction_focus_loss_preserves_ime_preedit_until_explicit_cancel_or_commit() {
+        let projection = test_projection(
+            "projection-focus-preedit",
+            "journal-focus-preedit",
+            "region-focus-preedit",
+            vec![candidate(0, "provider base")],
+        );
+        let state = test_state(vec![projection.clone()], Vec::new());
+        let mut session = CorrectionSession::open(&state, &projection.projection_id).unwrap();
+        session.update_ime_preedit("NFD e\u{301}").unwrap();
+        let preview = session.ime_preview_text().unwrap();
+
+        session.on_focus_lost();
+
+        assert!(session.editor().has_preedit());
+        assert_eq!(session.ime_preview_text().unwrap(), preview);
+        assert!(session.cancel_ime_preedit());
+        assert!(!session.editor().has_preedit());
+        assert_eq!(session.effective_text(), Some("provider base"));
     }
 
     #[test]

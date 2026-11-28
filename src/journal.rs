@@ -16,8 +16,10 @@ use std::{
     fmt::{self, Display, Formatter},
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
+use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
 
 pub(crate) const JOURNAL_SCHEMA_VERSION: u32 = 4;
 const LEGACY_JOURNAL_SCHEMA_VERSION: u32 = 1;
@@ -3028,7 +3030,8 @@ fn migrate_parsed_journal_to_four(
         .last()
         .map(|checkpoint| checkpoint.fingerprint)
         .ok_or_else(|| JournalError::invalid("legacy journal has no validated prefix"))?;
-    let mut writer = JournalWriter::create(destination_path.clone(), source.header.clone())?;
+    let stage = OwnedMigrationStage::create(&destination_path)?;
+    let mut writer = JournalWriter::create(stage.journal_path(), source.header.clone())?;
     let mut migrated_records = 0u64;
     for source_record in source.records {
         let sequence = writer.append_event(source_record.event)?;
@@ -3049,6 +3052,8 @@ fn migrate_parsed_journal_to_four(
         app_arrival_elapsed_ns: None,
     })?;
     writer.flush()?;
+    drop(writer);
+    stage.publish(&destination_path)?;
     Ok(JournalMigrationResult {
         destination_path,
         source_journal_id: source_journal_id.clone(),
@@ -3056,6 +3061,101 @@ fn migrate_parsed_journal_to_four(
         source_truncated_final_record: source.recovery.truncated_final_record,
         migrated_records,
     })
+}
+
+struct OwnedMigrationStage {
+    directory: PathBuf,
+    journal_path: PathBuf,
+    published: bool,
+}
+
+impl OwnedMigrationStage {
+    fn create(destination: &Path) -> Result<Self, JournalError> {
+        let parent = destination
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(JournalError::io)?;
+        if destination.exists() {
+            return Err(JournalError::io(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "schema-4 migration destination already exists",
+            )));
+        }
+        for attempt in 0..16u8 {
+            let name = format!(
+                ".lassoink-migration-{}-{attempt}.partial",
+                std::process::id()
+            );
+            let directory = parent.join(name);
+            match fs::create_dir(&directory) {
+                Ok(()) => {
+                    return Ok(Self {
+                        journal_path: directory.join("project.inkj"),
+                        directory,
+                        published: false,
+                    });
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(JournalError::io(error)),
+            }
+        }
+        Err(JournalError::io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate an owned schema-4 migration staging directory",
+        )))
+    }
+
+    fn journal_path(&self) -> PathBuf {
+        self.journal_path.clone()
+    }
+
+    fn publish(mut self, destination: &Path) -> Result<(), JournalError> {
+        let source_wide = migration_wide_path(&self.journal_path)?;
+        let destination_wide = migration_wide_path(destination)?;
+        // SAFETY: both NUL-terminated UTF-16 paths remain owned for the call.
+        // Only MOVEFILE_WRITE_THROUGH is set; omitting REPLACE_EXISTING keeps
+        // every pre-existing project untouched if another writer wins a race.
+        let succeeded = unsafe {
+            MoveFileExW(
+                source_wide.as_ptr(),
+                destination_wide.as_ptr(),
+                MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if succeeded == 0 {
+            return Err(JournalError::io(io::Error::last_os_error()));
+        }
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for OwnedMigrationStage {
+    fn drop(&mut self) {
+        if self.published {
+            let _ = fs::remove_dir(&self.directory);
+        } else {
+            // This directory was created exclusively by this migration call.
+            let _ = fs::remove_dir_all(&self.directory);
+        }
+    }
+}
+
+fn migration_wide_path(path: &Path) -> Result<Vec<u16>, JournalError> {
+    let units = path.as_os_str().encode_wide().count();
+    if units == 0 || units >= 32_767 || path.as_os_str().encode_wide().any(|unit| unit == 0) {
+        return Err(JournalError::invalid(
+            "schema-4 migration path is outside the Win32 path bound",
+        ));
+    }
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(units.saturating_add(1))
+        .map_err(|_| JournalError::limit("schema-4 migration path allocation failed"))?;
+    output.extend(path.as_os_str().encode_wide());
+    output.push(0);
+    Ok(output)
 }
 
 pub(crate) fn parse_journal(reader: impl Read) -> Result<JournalReadResult, JournalError> {
@@ -6459,6 +6559,10 @@ fn fnv_update(mut state: u64, bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        canvas::DirectCaptureEvent,
+        project_runtime::{ProjectWriterAck, ProjectWriterHandle},
+    };
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_PATH: AtomicU64 = AtomicU64::new(0);
@@ -6526,6 +6630,290 @@ mod tests {
             rotation_raw: None,
             raw_payload: vec![0x00, 0x80, source_sequence as u8, 0xff],
         }
+    }
+
+    fn project_capacity_fixture_directory() -> (PathBuf, PathBuf) {
+        fn require_env(key: &str, expected: &str) {
+            assert_eq!(
+                std::env::var(key).unwrap_or_default(),
+                expected,
+                "fixed synthetic project capacity fixture requires its hosted Windows guard"
+            );
+        }
+        require_env("CI", "true");
+        require_env("GITHUB_ACTIONS", "true");
+        require_env("GITHUB_REPOSITORY", "Herzchens/LassoInk");
+        require_env("GITHUB_EVENT_NAME", "pull_request");
+        require_env("GITHUB_BASE_REF", "main");
+        require_env("GITHUB_HEAD_REF", "feat/project-workflow");
+        require_env("LASSOINK_CAPACITY_HEAD_REPOSITORY", "Herzchens/LassoInk");
+        require_env("RUNNER_ENVIRONMENT", "github-hosted");
+        require_env("RUNNER_OS", "Windows");
+        require_env("RUNNER_ARCH", "X64");
+        require_env("LASSOINK_RUN_PROJECT_CAPACITY_TESTS", "1");
+
+        let runner_temp = PathBuf::from(
+            std::env::var_os("RUNNER_TEMP").expect("explicit GitHub RUNNER_TEMP is required"),
+        );
+        assert!(runner_temp.is_absolute());
+        let runner_temp = fs::canonicalize(runner_temp).expect("RUNNER_TEMP must exist");
+        let fixture = runner_temp.join("lassoink-project-capacity-data");
+        fs::create_dir(&fixture).expect("fixed synthetic fixture directory must be new");
+
+        let proof = PathBuf::from(
+            std::env::var_os("LASSOINK_PROJECT_CAPACITY_PROOF_OUT")
+                .expect("explicit synthetic capacity proof output is required"),
+        );
+        assert!(proof.is_absolute());
+        assert_eq!(
+            proof.file_name().and_then(|name| name.to_str()),
+            Some("lassoink-project-capacity-proof.json")
+        );
+        let proof_parent = proof.parent().expect("proof output needs a parent");
+        assert_eq!(
+            fs::canonicalize(proof_parent).expect("proof parent must exist"),
+            runner_temp,
+            "proof output must be a direct child of RUNNER_TEMP"
+        );
+        (fixture, proof)
+    }
+
+    struct RunnerTempFixture(PathBuf);
+
+    impl Drop for RunnerTempFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn cap_failure_probe(path: &Path) -> (bool, bool, bool) {
+        let mut writer = JournalWriter::create(path.to_path_buf(), header("capacity-cap-probe"))
+            .expect("synthetic cap probe journal must be new");
+        let mut prefix = Vec::new();
+        writer.file.seek(SeekFrom::Start(0)).unwrap();
+        writer.file.read_to_end(&mut prefix).unwrap();
+        writer.file.seek(SeekFrom::End(0)).unwrap();
+        let next_sample = sample(
+            "direct-wm-pointer",
+            "capacity-cap-probe-stroke",
+            1,
+            10,
+            Some(100),
+            true,
+            10,
+        );
+
+        writer.state.last_sequence = MAX_JOURNAL_RECORDS as u64;
+        let record_cap_rejected = writer.append_sample_record(next_sample.clone()).is_err();
+        writer.state.last_sequence = 0;
+        writer.bytes_written = MAX_JOURNAL_BYTES;
+        let byte_cap_rejected = writer.append_sample_record(next_sample).is_err();
+        let writer_remained_usable = !writer.is_poisoned();
+        drop(writer);
+
+        let prefix_preserved =
+            fs::read(path).expect("cap probe prefix must remain readable") == prefix;
+        let _ = fs::remove_file(path);
+        (
+            record_cap_rejected,
+            byte_cap_rejected,
+            writer_remained_usable && prefix_preserved,
+        )
+    }
+
+    #[test]
+    fn journal_record_and_byte_caps_reject_without_mutating_the_valid_prefix() {
+        let path = temp_path("cap-boundaries");
+        let (record_cap_rejected, byte_cap_rejected, prefix_preserved) = cap_failure_probe(&path);
+        assert!(record_cap_rejected);
+        assert!(byte_cap_rejected);
+        assert!(prefix_preserved);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    #[ignore = "fixed synthetic record/payload growth proof; run only on the guarded hosted Windows job"]
+    fn fixed_synthetic_project_capacity_hosted_windows() {
+        let (fixture_directory, proof_path) = project_capacity_fixture_directory();
+        let _cleanup = RunnerTempFixture(fixture_directory.clone());
+        let journal_path = fixture_directory.join("synthetic-capacity.inkj");
+        let writer = JournalWriter::create(
+            journal_path.clone(),
+            header("synthetic-project-capacity-v1"),
+        )
+        .expect("fixed synthetic project journal must be created");
+        let mut project_writer = ProjectWriterHandle::spawn(writer).unwrap();
+        let payload_sizes = [0usize, 64, MAX_RAW_PAYLOAD_BYTES];
+        let samples_per_size = 64usize;
+        let mut batch_ack_ms = Vec::new();
+        let mut total_payload_bytes = 0usize;
+        let mut total_sample_records = 0usize;
+        for (batch_index, payload_size) in payload_sizes.iter().copied().enumerate() {
+            let stroke_id = format!("synthetic-capacity-stroke-{batch_index}");
+            let first = sample("direct-wm-pointer", &stroke_id, 1, 10, Some(100), true, 10);
+            let target = first.stroke_ref("synthetic-project-capacity-v1").unwrap();
+            let mut events = Vec::new();
+            events
+                .try_reserve_exact(samples_per_size + 2)
+                .expect("synthetic event vector is bounded");
+            events.push(DirectCaptureEvent::StrokeStarted {
+                target: target.clone(),
+                view_frame: StrokeViewFrame::default(),
+                app_arrival_elapsed_ns: 1,
+            });
+            for index in 0..samples_per_size {
+                let source_sequence = (batch_index * samples_per_size + index + 1) as u64;
+                let mut physical = sample(
+                    "direct-wm-pointer",
+                    &stroke_id,
+                    source_sequence,
+                    10 + u128::from(source_sequence),
+                    Some(100 + source_sequence),
+                    true,
+                    i64::try_from(source_sequence).unwrap_or(i64::MAX),
+                );
+                physical.raw_payload = vec![0x5A; payload_size];
+                total_payload_bytes = total_payload_bytes
+                    .checked_add(physical.raw_payload.len())
+                    .expect("fixed synthetic payload total fits usize");
+                events.push(DirectCaptureEvent::PhysicalSample(Box::new(physical)));
+            }
+            events.push(DirectCaptureEvent::StrokeCommitRequested {
+                target,
+                app_arrival_elapsed_ns: 1000 + batch_index as u128,
+            });
+            let batch_id = u64::try_from(batch_index + 1).unwrap();
+            let started = std::time::Instant::now();
+            project_writer
+                .try_capture_batch(batch_id, events)
+                .expect("fixed synthetic batch must fit the bounded writer queue");
+            let deadline = started + std::time::Duration::from_secs(120);
+            let records = loop {
+                let mut found = None;
+                for acknowledgement in project_writer.drain_acks() {
+                    match acknowledgement {
+                        ProjectWriterAck::CaptureCommitted {
+                            batch_id: acknowledged,
+                            records,
+                        } if acknowledged == batch_id => found = Some(records),
+                        ProjectWriterAck::CaptureFailed {
+                            batch_id: acknowledged,
+                            ..
+                        } if acknowledged == batch_id => {
+                            panic!("synthetic project writer rejected a bounded capacity batch")
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(records) = found {
+                    break records;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "synthetic capture batch did not receive a durable ACK"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            };
+            total_sample_records += records
+                .iter()
+                .filter(|record| matches!(&record.event, JournalEvent::PhysicalSample(_)))
+                .count();
+            batch_ack_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        project_writer
+            .finish(5_000, Some("fixed synthetic capacity proof".to_owned()))
+            .expect("fixed synthetic project writer must finalize");
+
+        let replay_started = std::time::Instant::now();
+        let complete = read_journal(&journal_path).expect("synthetic journal must replay");
+        let startup_full_replay_ms = replay_started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(total_sample_records, samples_per_size * payload_sizes.len());
+        assert_eq!(complete.state.physical_samples.len(), total_sample_records);
+        let journal_bytes_before_torn_tail = fs::metadata(&journal_path).unwrap().len();
+
+        let snapshot_path = default_snapshot_path(&journal_path);
+        let mut append = JournalWriter::open_append(journal_path.clone()).unwrap();
+        append.write_snapshot(&snapshot_path).unwrap();
+        let current_session_id = append.active_session_id().to_owned();
+        append
+            .append_event_record(JournalEvent::Metadata(JournalMetadata {
+                scope: MetadataScope::Session,
+                scope_id: current_session_id,
+                source_api: None,
+                device_id: None,
+                key: "synthetic-capacity-tail".to_owned(),
+                value: "fixed-tail-record".to_owned(),
+                provenance: "fixed-synthetic-capacity-proof".to_owned(),
+                app_arrival_elapsed_ns: 6000,
+            }))
+            .unwrap();
+        append.flush().unwrap();
+        drop(append);
+
+        let full_with_tail = read_journal(&journal_path).unwrap();
+        let mut torn = OpenOptions::new().append(true).open(&journal_path).unwrap();
+        torn.write_all(b"synthetic-torn-final-tail").unwrap();
+        torn.sync_all().unwrap();
+        drop(torn);
+        let partial = read_journal(&journal_path).unwrap();
+        assert!(partial.recovery.truncated_final_record);
+        let snapshot_started = std::time::Instant::now();
+        let snapshot_replay = load_with_snapshot(&journal_path, &snapshot_path).unwrap();
+        let snapshot_tail_replay_ms = snapshot_started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(snapshot_replay.disposition, SnapshotDisposition::Used);
+        assert_eq!(snapshot_replay.replayed_tail_records, 1);
+        assert_eq!(snapshot_replay.state, full_with_tail.state);
+
+        let mut recovered_writer = JournalWriter::open_append(journal_path.clone()).unwrap();
+        assert!(recovered_writer.recovered_truncated_final_record());
+        recovered_writer.flush().unwrap();
+        drop(recovered_writer);
+        let recovered = read_journal(&journal_path).unwrap();
+        assert!(!recovered.recovery.truncated_final_record);
+        assert_eq!(recovered.state, full_with_tail.state);
+
+        let cap_path = fixture_directory.join("synthetic-cap-probe.inkj");
+        let (record_cap_rejected, byte_cap_rejected, cap_prefix_preserved) =
+            cap_failure_probe(&cap_path);
+        assert!(record_cap_rejected && byte_cap_rejected && cap_prefix_preserved);
+        assert!(total_payload_bytes > 0);
+
+        let proof = serde_json::json!({
+            "schema_version": 1,
+            "synthetic_only": true,
+            "hardware_or_model_evidence": false,
+            "capture_sample_records": total_sample_records,
+            "payload_mix_bytes": payload_sizes,
+            "samples_per_payload_size": samples_per_size,
+            "total_raw_payload_bytes": total_payload_bytes,
+            "writer_batch_ack_latency_ms": batch_ack_ms,
+            "journal_bytes_before_recovery_tail": journal_bytes_before_torn_tail,
+            "journal_bytes_after_recovery": fs::metadata(&journal_path).unwrap().len(),
+            "journal_record_cap": MAX_JOURNAL_RECORDS,
+            "journal_byte_cap": MAX_JOURNAL_BYTES,
+            "journal_line_cap": MAX_JOURNAL_LINE_BYTES,
+            "raw_payload_cap": MAX_RAW_PAYLOAD_BYTES,
+            "cap_probe_method": "test-only boundary counters set to the production limits; append rejection and unchanged prefix verified",
+            "startup_full_replay_ms": startup_full_replay_ms,
+            "snapshot_tail_validation_ms": snapshot_tail_replay_ms,
+            "snapshot_loader_validates_full_journal_before_using_snapshot": true,
+            "snapshot_used": snapshot_replay.disposition == SnapshotDisposition::Used,
+            "snapshot_tail_records_replayed": snapshot_replay.replayed_tail_records,
+            "torn_tail_recovery_verified": !recovered.recovery.truncated_final_record
+                && recovered.state == full_with_tail.state,
+            "record_cap_rejected_without_disk_change": record_cap_rejected && cap_prefix_preserved,
+            "byte_cap_rejected_without_disk_change": byte_cap_rejected && cap_prefix_preserved,
+            "synthetic_profile": "three 64-sample strokes with raw payload sizes 0, 64, and 8192 bytes",
+        });
+        let proof_bytes = serde_json::to_vec_pretty(&proof).unwrap();
+        let mut proof_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&proof_path)
+            .expect("synthetic capacity proof must not overwrite a prior artifact");
+        proof_file.write_all(&proof_bytes).unwrap();
+        proof_file.flush().unwrap();
+        proof_file.sync_all().unwrap();
     }
 
     fn target_of(sample: &PhysicalSample, journal_id: &str) -> StrokeRef {
@@ -8894,6 +9282,59 @@ mod tests {
     }
 
     #[test]
+    fn migration_preserves_existing_destination_and_owned_stage_on_publish_race() {
+        let source_path = temp_path("migration-race-source");
+        let destination_path = temp_path("migration-race-destination");
+        let legacy_header = header("migration-race-source-id");
+        let legacy_sample = sample(
+            "direct-wm-pointer",
+            "migration-race-stroke",
+            1,
+            10,
+            Some(5),
+            true,
+            1,
+        );
+        let mut source_bytes = encode_row(&encode_header_fields(
+            &legacy_header,
+            LEGACY_JOURNAL_SCHEMA_VERSION,
+        ))
+        .unwrap();
+        source_bytes.extend_from_slice(
+            &encode_row(
+                &encode_sample_fields("P", 1, &legacy_sample, LEGACY_JOURNAL_SCHEMA_VERSION)
+                    .unwrap(),
+            )
+            .unwrap(),
+        );
+        fs::write(&source_path, &source_bytes).unwrap();
+        let preexisting = b"leave this destination unchanged";
+        fs::write(&destination_path, preexisting).unwrap();
+
+        assert!(migrate_schema_one_to_four(&source_path, destination_path.clone()).is_err());
+        assert_eq!(fs::read(&source_path).unwrap(), source_bytes);
+        assert_eq!(fs::read(&destination_path).unwrap(), preexisting);
+
+        let racing_destination = temp_path("migration-publish-race");
+        let stage = OwnedMigrationStage::create(&racing_destination).unwrap();
+        let owned_stage_directory = stage.directory.clone();
+        let mut staged_writer =
+            JournalWriter::create(stage.journal_path(), header("migration-race-staging-id"))
+                .unwrap();
+        staged_writer.flush().unwrap();
+        drop(staged_writer);
+        fs::write(&racing_destination, preexisting).unwrap();
+
+        assert!(stage.publish(&racing_destination).is_err());
+        assert_eq!(fs::read(&racing_destination).unwrap(), preexisting);
+        assert!(!owned_stage_directory.exists());
+
+        fs::remove_file(source_path).unwrap();
+        fs::remove_file(destination_path).unwrap();
+        fs::remove_file(racing_destination).unwrap();
+    }
+
+    #[test]
     fn schema_two_to_four_migration_preserves_raw_order_and_logical_view() {
         let source_path = temp_path("schema-two-source");
         let destination_path = temp_path("schema-two-migrated");
@@ -9245,6 +9686,17 @@ REDO\t12\tsession-2\t6\t300\t10\n";
             [1, 2, 3, 4]
         );
         cleanup_journal(&path);
+    }
+
+    #[test]
+    fn new_project_creation_never_overwrites_an_existing_path() {
+        let path = temp_path("create-no-clobber");
+        let original = b"pre-existing project bytes";
+        fs::write(&path, original).unwrap();
+
+        assert!(JournalWriter::create(path.clone(), header("new-project")).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -557,6 +557,10 @@ pub(crate) struct CanvasToolCaptureContext<'a> {
 }
 
 impl CanvasToolGestureTracker {
+    pub(crate) fn has_active_gesture(&self) -> bool {
+        !self.active.is_empty()
+    }
+
     pub(crate) fn cancel_all(&mut self) {
         self.active.clear();
     }

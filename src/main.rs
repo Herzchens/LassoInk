@@ -10,10 +10,12 @@ mod export;
 #[allow(dead_code)]
 mod journal;
 mod process_cpu;
+mod project_dialog;
 mod project_runtime;
 #[allow(dead_code)]
 mod provider_protocol;
 mod session;
+mod user_data;
 mod win32_pointer;
 mod windows_clipboard;
 mod wintab;
@@ -51,6 +53,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
     error::Error,
+    ffi::OsStr,
     io,
     ops::Range,
     path::{Path, PathBuf},
@@ -64,9 +67,10 @@ use std::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 use win32_pointer::{
-    CaptureMode, CaptureSource, LifecycleEventKind, LifecycleEventRecord, MouseMessageOrigin,
-    PointerMessageKind, ProbeRecord, ProbeState, ProbeSummary, PublicEventCapability,
-    PublicWinitEventData, PublicWinitEventRecord, StorageLimit, WintabPacketTimeMode, WintabStatus,
+    CaptureMode, CaptureSource, LifecycleEventKind, LifecycleEventRecord, ModalNativeObserver,
+    ModalNativeObserverError, ModalObservationFence, MouseMessageOrigin, PointerMessageKind,
+    ProbeRecord, ProbeState, ProbeSummary, PublicEventCapability, PublicWinitEventData,
+    PublicWinitEventRecord, SessionOutputStage, StorageLimit, WintabPacketTimeMode, WintabStatus,
 };
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime};
@@ -82,7 +86,7 @@ use wintab::{WT_DEFBASE, WintabCapture, WintabControlObserver};
 
 const STATUS: &str = "LassoInk M3: canonical capture lock is Direct WM_POINTER/GetPointerPenInfoHistory + Windows Ink ON; diagnostics elsewhere do not requalify it";
 const CONVERT_POLICY: &str = "F4 Convert requires an explicit local --provider-config; no provider is selected by default. Gate 0 remains PROVISIONAL PASS with criterion-8 capture CPU and physical pen-to-display latency debt partial and nonblocking.";
-const STORAGE_POLICY: &str = "Bounded local session output under the selected session directory; 4,096 retained events, 131,072 native samples, 65,536 direct samples per history, 4,096 Wintab packets per message, and bounded parser/metrics partitions.";
+const STORAGE_POLICY: &str = "Canonical project journals and local diagnostic TSV output are stored separately; diagnostic output failure does not stop a healthy project journal.";
 const TITLE_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const EVENT_LOOP_WAKE_MARKER_THRESHOLD_NS: u128 = 50_000_000;
 const MAX_UI_POINTER_OWNERS: usize = 32;
@@ -142,8 +146,9 @@ struct ProbeApp {
     wintab_control_observer: Option<WintabControlObserver>,
     wintab_control_pending: Arc<AtomicBool>,
     session_writer: Option<SessionWriter>,
-    session_path: PathBuf,
+    session_path: Option<PathBuf>,
     session_writer_failed: bool,
+    diagnostics_status: Option<String>,
     project_writer: Option<ProjectWriterHandle>,
     project_path: PathBuf,
     project_journal_id: String,
@@ -152,6 +157,12 @@ struct ProbeApp {
     pending_convert: Option<PendingConvert>,
     #[cfg(test)]
     last_provider_error_code: Option<String>,
+    // Test-only injection; the real thread-local poison bit is never reset.
+    #[cfg(test)]
+    injected_modal_observer_poison: bool,
+    // Test-only replacement for choosing a native close prompt response.
+    #[cfg(test)]
+    poisoned_close_choice_override: Option<project_dialog::CloseChoice>,
     correction_session: Option<CorrectionSession>,
     pending_correction: Option<PendingCorrectionWrite>,
     pending_export: Option<PendingExport>,
@@ -196,11 +207,121 @@ struct ProbeApp {
     canvas_move_drag_start: Option<(f64, f64)>,
     canvas_pan_drag_last: Option<(f64, f64)>,
     canvas_status: String,
+    close_state: CloseState,
+    close_after_correction_ack: bool,
+    project_finish_result: Option<Result<(), String>>,
+    owned_dialog_open: bool,
+    modal_native_observer: Option<ModalNativeObserver>,
+    pending_close_choice_resolution: Option<CloseChoiceResolution>,
+    poisoned_close_prompt_pending: bool,
+    poisoned_close_recovery_active: bool,
+    project_writer_stopped_with_deferred_batch: bool,
+    deferred_owned_modal_request: Option<DeferredOwnedModalRequest>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CloseState {
+    Open,
+    AwaitingCorrectionSave,
+    Draining,
+    FinishingProject,
+    Complete,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CloseRequestPlan {
+    WaitForCapturedBatch,
+    WaitForCorrectionWrite,
+    AskForChoice,
+    BeginShutdown,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CloseChoiceResolution {
+    Save,
+    Discard,
+    Cancel,
+    RequireImeResolution,
+    BeginShutdown,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ClosePromptMode {
+    GuardedOwnedModal,
+    PoisonedCloseRecovery,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OwnedModalError {
+    AlreadyOpen,
+    ActiveInteraction,
+    PendingCapture,
+    ObservationUnavailable,
+    OwnershipBoundaryFailed,
+}
+
+enum DeferredOwnedModalRequest {
+    ProjectDialog { open_existing: bool },
+    CloseChoice,
+    Error { title: String, message: String },
+}
+
+impl OwnedModalError {
+    fn status(self) -> &'static str {
+        match self {
+            Self::AlreadyOpen => "Another project dialog is already active.",
+            Self::ActiveInteraction => {
+                "Finish the active pen, canvas gesture, or text composition and refocus this window before opening a dialog."
+            }
+            Self::PendingCapture => {
+                "Captured input is still being saved; the dialog will open when it finishes."
+            }
+            Self::ObservationUnavailable => {
+                "Pen input could not be checked safely; no dialog was opened."
+            }
+            Self::OwnershipBoundaryFailed => {
+                "Pen input ownership could not be confirmed; project capture was stopped safely."
+            }
+        }
+    }
+}
+
+fn close_request_plan(
+    has_deferred_capture: bool,
+    has_pending_correction: bool,
+    has_dirty_correction: bool,
+    has_ime_preedit: bool,
+) -> CloseRequestPlan {
+    if has_deferred_capture {
+        CloseRequestPlan::WaitForCapturedBatch
+    } else if has_pending_correction {
+        CloseRequestPlan::WaitForCorrectionWrite
+    } else if has_dirty_correction || has_ime_preedit {
+        CloseRequestPlan::AskForChoice
+    } else {
+        CloseRequestPlan::BeginShutdown
+    }
+}
+
+fn resolve_close_choice(
+    choice: project_dialog::CloseChoice,
+    has_dirty_correction: bool,
+    has_ime_preedit: bool,
+) -> CloseChoiceResolution {
+    match choice {
+        project_dialog::CloseChoice::Cancel => CloseChoiceResolution::Cancel,
+        project_dialog::CloseChoice::Discard => CloseChoiceResolution::Discard,
+        project_dialog::CloseChoice::Save if has_ime_preedit => {
+            CloseChoiceResolution::RequireImeResolution
+        }
+        project_dialog::CloseChoice::Save if has_dirty_correction => CloseChoiceResolution::Save,
+        project_dialog::CloseChoice::Save => CloseChoiceResolution::BeginShutdown,
+    }
 }
 
 struct RunOptions {
     capture_mode: CaptureMode,
-    session_path: PathBuf,
+    session_path: Option<PathBuf>,
     project_path: PathBuf,
     open_project: bool,
     metadata: BTreeMap<String, String>,
@@ -252,6 +373,7 @@ struct PendingExport {
     cancelled: Arc<AtomicBool>,
     result_receiver: Option<std::sync::mpsc::Receiver<Result<(), export::ExportRequestError>>>,
     worker: Option<std::thread::JoinHandle<()>>,
+    completed_result: Option<Result<(), export::ExportRequestError>>,
 }
 
 impl Drop for PendingExport {
@@ -352,11 +474,14 @@ struct PendingCorrectionWrite {
 enum DirectUiPointerRoute {
     Canvas,
     Unowned,
+    ModalOwned,
     CapacityExceeded,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CorrectionPaneAction {
+    NewProject,
+    OpenProject,
     Convert,
     Save,
     Reset,
@@ -374,18 +499,198 @@ enum CorrectionPaneAction {
 struct DirectUiPointerOwnerTracker {
     ui_owned: HashMap<(isize, u32), Option<CorrectionPaneAction>>,
     canvas_owned: HashSet<(isize, u32)>,
+    modal_owned: HashSet<(isize, u32)>,
+    modal_quarantined: HashSet<(isize, u32)>,
+    modal_pointer_owned: HashSet<u32>,
+    modal_pointer_quarantined: HashSet<u32>,
+    modal_mouse_suppression: HashSet<u32>,
     // One separately bounded overflow slot preserves the next UI contact;
     // further simultaneous pane contacts fail capture instead of changing owner.
     overflow_ui_owned: Option<((isize, u32), Option<CorrectionPaneAction>)>,
 }
 
 impl DirectUiPointerOwnerTracker {
+    fn reconcile_modal_pointer_ids(&mut self, active_ids: &[u32], quarantined_ids: &[u32]) -> bool {
+        if active_ids.len() > MAX_DIRECT_CANVAS_POINTER_OWNERS
+            || quarantined_ids.len() > MAX_DIRECT_CANVAS_POINTER_OWNERS
+            || self.modal_mouse_suppression.len().saturating_add(
+                quarantined_ids
+                    .iter()
+                    .filter(|pointer_id| !self.modal_mouse_suppression.contains(pointer_id))
+                    .count(),
+            ) > MAX_DIRECT_CANVAS_POINTER_OWNERS
+            || self
+                .modal_pointer_owned
+                .try_reserve(active_ids.len())
+                .is_err()
+            || self
+                .modal_pointer_quarantined
+                .try_reserve(quarantined_ids.len())
+                .is_err()
+            || self
+                .modal_mouse_suppression
+                .try_reserve(quarantined_ids.len())
+                .is_err()
+        {
+            return false;
+        }
+        self.modal_pointer_owned.clear();
+        self.modal_pointer_owned.extend(active_ids.iter().copied());
+        self.modal_pointer_quarantined.clear();
+        self.modal_pointer_quarantined
+            .extend(quarantined_ids.iter().copied());
+        self.modal_mouse_suppression
+            .extend(quarantined_ids.iter().copied());
+        true
+    }
+
+    fn modal_pointer_quarantine_snapshot(&self) -> Option<Vec<u32>> {
+        let mut snapshot = Vec::new();
+        snapshot
+            .try_reserve_exact(self.modal_pointer_quarantined.len())
+            .ok()?;
+        snapshot.extend(self.modal_pointer_quarantined.iter().copied());
+        Some(snapshot)
+    }
+
+    #[cfg(test)]
+    fn retain_modal_contacts(
+        &mut self,
+        active_keys: &[(isize, u32)],
+        seen_keys: &[(isize, u32)],
+        pointer_ids: &[u32],
+    ) -> bool {
+        let new_active_keys = active_keys
+            .iter()
+            .filter(|key| !self.modal_owned.contains(key))
+            .count();
+        let new_seen_keys = seen_keys
+            .iter()
+            .filter(|key| !self.modal_quarantined.contains(key))
+            .count();
+        let mut new_pointer_ids = 0usize;
+        for (index, pointer_id) in pointer_ids.iter().enumerate() {
+            if !self.modal_mouse_suppression.contains(pointer_id)
+                && !pointer_ids[..index].contains(pointer_id)
+            {
+                new_pointer_ids = new_pointer_ids.saturating_add(1);
+            }
+        }
+        if self.modal_owned.len().saturating_add(new_active_keys) > MAX_DIRECT_CANVAS_POINTER_OWNERS
+            || self.modal_quarantined.len().saturating_add(new_seen_keys)
+                > MAX_DIRECT_CANVAS_POINTER_OWNERS
+            || self
+                .modal_mouse_suppression
+                .len()
+                .saturating_add(new_pointer_ids)
+                > MAX_DIRECT_CANVAS_POINTER_OWNERS
+            || self.modal_owned.try_reserve(new_active_keys).is_err()
+            || self.modal_quarantined.try_reserve(new_seen_keys).is_err()
+            || self
+                .modal_mouse_suppression
+                .try_reserve(new_pointer_ids)
+                .is_err()
+        {
+            return false;
+        }
+        self.modal_owned.extend(active_keys.iter().copied());
+        self.modal_quarantined.extend(seen_keys.iter().copied());
+        self.modal_mouse_suppression
+            .extend(pointer_ids.iter().copied());
+        true
+    }
+
+    fn route_modal_continuation(&mut self, key: (isize, u32), kind: PointerMessageKind) -> bool {
+        if self.modal_pointer_quarantined.contains(&key.1) {
+            if kind == PointerMessageKind::Up {
+                self.modal_pointer_owned.remove(&key.1);
+                self.modal_mouse_suppression.insert(key.1);
+            }
+            return true;
+        }
+        if self.modal_quarantined.contains(&key) {
+            if kind == PointerMessageKind::Up {
+                self.modal_owned.remove(&key);
+                self.modal_mouse_suppression.insert(key.1);
+            }
+            return true;
+        }
+        if !self.modal_owned.contains(&key) {
+            let has_new_owner = self.canvas_owned.contains(&key)
+                || self.ui_owned.contains_key(&key)
+                || self
+                    .overflow_ui_owned
+                    .is_some_and(|(overflow_key, _)| overflow_key == key);
+            if !self.modal_mouse_suppression.contains(&key.1) || has_new_owner {
+                return false;
+            }
+            return true;
+        }
+        if kind == PointerMessageKind::Up {
+            self.modal_owned.remove(&key);
+            self.modal_mouse_suppression.insert(key.1);
+        }
+        true
+    }
+
+    fn has_modal_pointer_id(&self, pointer_id: u32) -> bool {
+        self.modal_pointer_owned.contains(&pointer_id)
+            || self.modal_pointer_quarantined.contains(&pointer_id)
+            || self
+                .modal_owned
+                .iter()
+                .any(|(_, active_pointer_id)| *active_pointer_id == pointer_id)
+            || self.modal_mouse_suppression.contains(&pointer_id)
+    }
+
+    fn has_active_contact(&self) -> bool {
+        !self.ui_owned.is_empty()
+            || !self.canvas_owned.is_empty()
+            || !self.modal_owned.is_empty()
+            || !self.modal_pointer_owned.is_empty()
+            || self.overflow_ui_owned.is_some()
+    }
+
+    fn consume_modal_mouse_suppression(&mut self, pointer_id: u32) {
+        self.modal_mouse_suppression.remove(&pointer_id);
+    }
+
+    fn release_modal_pointer_id(&mut self, pointer_id: u32) -> bool {
+        let native_modal_active = self.modal_pointer_owned.remove(&pointer_id);
+        let native_modal_quarantined = self.modal_pointer_quarantined.contains(&pointer_id);
+        let active = self
+            .modal_owned
+            .iter()
+            .any(|(_, active_pointer_id)| *active_pointer_id == pointer_id);
+        let quarantined = self
+            .modal_quarantined
+            .iter()
+            .any(|(_, quarantined_pointer_id)| *quarantined_pointer_id == pointer_id);
+        let previously_suppressed = self.modal_mouse_suppression.contains(&pointer_id);
+        self.modal_owned
+            .retain(|(_, active_pointer_id)| *active_pointer_id != pointer_id);
+        if active {
+            self.modal_mouse_suppression.insert(pointer_id);
+        }
+        active
+            || quarantined
+            || previously_suppressed
+            || native_modal_active
+            || native_modal_quarantined
+    }
+
     fn route_down(
         &mut self,
         key: (isize, u32),
         starts_in_ui: bool,
         action: Option<CorrectionPaneAction>,
     ) -> DirectUiPointerRoute {
+        self.modal_pointer_owned.remove(&key.1);
+        self.modal_pointer_quarantined.remove(&key.1);
+        if self.modal_owned.contains(&key) {
+            self.modal_owned.remove(&key);
+        }
+        self.modal_quarantined.remove(&key);
         if self.ui_owned.contains_key(&key)
             || self
                 .overflow_ui_owned
@@ -420,6 +725,9 @@ impl DirectUiPointerOwnerTracker {
         kind: PointerMessageKind,
         action_at_release: Option<CorrectionPaneAction>,
     ) -> (DirectUiPointerRoute, Option<CorrectionPaneAction>) {
+        if self.route_modal_continuation(key, kind) {
+            return (DirectUiPointerRoute::ModalOwned, None);
+        }
         let saved_action = self.ui_owned.get(&key).copied().or_else(|| {
             self.overflow_ui_owned
                 .filter(|(overflow_key, _)| *overflow_key == key)
@@ -455,6 +763,7 @@ impl DirectUiPointerOwnerTracker {
     }
 
     fn release_pointer_id(&mut self, pointer_id: u32) -> DirectUiPointerRoute {
+        let was_modal_owned = self.release_modal_pointer_id(pointer_id);
         let was_canvas_owned = self
             .canvas_owned
             .iter()
@@ -482,6 +791,8 @@ impl DirectUiPointerOwnerTracker {
             DirectUiPointerRoute::Canvas
         } else if was_ui_owned {
             DirectUiPointerRoute::Unowned
+        } else if was_modal_owned {
+            DirectUiPointerRoute::ModalOwned
         } else {
             DirectUiPointerRoute::Canvas
         }
@@ -543,6 +854,8 @@ struct CorrectionPaneLayout {
     editor_row_hit_offsets: Vec<Vec<i32>>,
     action_row: Option<usize>,
     action_hit_targets: Vec<(Range<i32>, CorrectionPaneAction)>,
+    project_action_row: Option<usize>,
+    project_action_hit_targets: Vec<(Range<i32>, CorrectionPaneAction)>,
     format_row: Option<usize>,
     format_hit_targets: Vec<(Range<i32>, CorrectionPaneAction)>,
     scroll_regions: Vec<CorrectionPaneScrollRegion>,
@@ -913,6 +1226,17 @@ fn correction_action_hit_targets(
     measured_action_hit_targets(label, &labels, measurements)
 }
 
+fn project_action_hit_targets(
+    label: &str,
+    measurements: &mut GdiTextAdvanceCache,
+) -> io::Result<Vec<(Range<i32>, CorrectionPaneAction)>> {
+    let labels = [
+        ("[New]", CorrectionPaneAction::NewProject),
+        ("[Open]", CorrectionPaneAction::OpenProject),
+    ];
+    measured_action_hit_targets(label, &labels, measurements)
+}
+
 fn correction_format_hit_targets(
     label: &str,
     formats: export::ExportFormats,
@@ -982,6 +1306,17 @@ fn should_process_winit_mouse_input(
             }
             MouseMessageOrigin::TouchPromoted { .. } | MouseMessageOrigin::Unknown => true,
         })
+}
+
+fn modal_mouse_input_is_owned(
+    owners: &DirectUiPointerOwnerTracker,
+    origin: MouseMessageOrigin,
+) -> bool {
+    match origin {
+        MouseMessageOrigin::PenPromoted { cursor_id }
+        | MouseMessageOrigin::TouchPromoted { cursor_id } => owners.has_modal_pointer_id(cursor_id),
+        MouseMessageOrigin::Unknown => false,
+    }
 }
 
 fn move_text_editor_cursor(editor: &mut CorrectionTextEditor, right: bool, extend: bool) {
@@ -1242,6 +1577,16 @@ fn correction_pane_action_at_client_layout(
             &layout.format_hit_targets
         };
         return targets
+            .iter()
+            .find(|(target, _)| target.contains(&action_offset))
+            .map(|(_, action)| *action);
+    }
+    if layout.project_action_row == Some(row) {
+        let action_offset = x
+            .saturating_sub(pane_left)
+            .saturating_sub(CORRECTION_PANE_PADDING_PX);
+        return layout
+            .project_action_hit_targets
             .iter()
             .find(|(target, _)| target.contains(&action_offset))
             .map(|(_, action)| *action);
@@ -1521,6 +1866,10 @@ fn cancel_mouse_canvas_gestures(
 }
 
 impl PendingRecordCursor {
+    fn is_at_end(&self, pending_len: usize) -> bool {
+        self.next_index == pending_len
+    }
+
     fn take_new_range(&mut self, pending_len: usize) -> Range<usize> {
         if pending_len < self.next_index {
             self.next_index = 0;
@@ -1533,6 +1882,114 @@ impl PendingRecordCursor {
     fn reset_after_buffer_clear(&mut self) {
         self.next_index = 0;
     }
+}
+
+fn modal_capture_fence_ready(
+    cursor: &PendingRecordCursor,
+    pending_records: usize,
+    observation_sequences: usize,
+    modal_ownership_tags: usize,
+    has_deferred_batch: bool,
+) -> bool {
+    !has_deferred_batch
+        && pending_records == observation_sequences
+        && pending_records == modal_ownership_tags
+        && cursor.is_at_end(pending_records)
+}
+
+fn close_resolution_transition_ready(
+    cursor: &PendingRecordCursor,
+    pending_records: usize,
+    observation_sequences: usize,
+    modal_ownership_tags: usize,
+    has_deferred_batch: bool,
+    has_active_contact: bool,
+) -> bool {
+    !has_active_contact
+        && modal_capture_fence_ready(
+            cursor,
+            pending_records,
+            observation_sequences,
+            modal_ownership_tags,
+            has_deferred_batch,
+        )
+}
+
+fn close_prompt_mode(observer_poisoned: bool) -> ClosePromptMode {
+    if observer_poisoned {
+        ClosePromptMode::PoisonedCloseRecovery
+    } else {
+        ClosePromptMode::GuardedOwnedModal
+    }
+}
+
+fn poisoned_close_prompt_ready(
+    observer_poisoned: bool,
+    owned_dialog_open: bool,
+    has_deferred_capture: bool,
+    has_pending_correction: bool,
+) -> bool {
+    observer_poisoned && !owned_dialog_open && !has_deferred_capture && !has_pending_correction
+}
+
+fn resolve_poisoned_close_choice(
+    choice: project_dialog::CloseChoice,
+    has_dirty_correction: bool,
+    has_ime_preedit: bool,
+) -> CloseChoiceResolution {
+    resolve_close_choice(choice, has_dirty_correction, has_ime_preedit)
+}
+
+fn modal_canonical_capture_permitted(owned_dialog_open: bool) -> bool {
+    !owned_dialog_open
+}
+
+fn modal_window_event_is_observable(owned_dialog_open: bool, event: &WindowEvent) -> bool {
+    !owned_dialog_open || matches!(event, WindowEvent::Focused(_))
+}
+
+fn modal_probe_fence_is_owned(state: &ProbeState, fence: &ModalObservationFence) -> bool {
+    if fence.end_sequence_exclusive < fence.start_sequence
+        || fence.start_record_index > state.pending_records().len()
+        || state.pending_records().len() != state.pending_record_observation_sequences().len()
+        || state.pending_records().len() != state.pending_record_modal_ownership().len()
+    {
+        return false;
+    }
+    state.pending_record_observation_sequences()[fence.start_record_index..]
+        .iter()
+        .zip(state.pending_record_modal_ownership()[fence.start_record_index..].iter())
+        .take_while(|(sequence, _)| **sequence < fence.end_sequence_exclusive)
+        .all(|(sequence, modal_owned)| *sequence >= fence.start_sequence && *modal_owned)
+        && !fence.overflowed
+}
+
+struct OwnedModalFlagGuard<'a>(&'a mut bool);
+
+impl<'a> OwnedModalFlagGuard<'a> {
+    fn enter(owned_dialog_open: &'a mut bool) -> Result<Self, OwnedModalError> {
+        if *owned_dialog_open {
+            return Err(OwnedModalError::AlreadyOpen);
+        }
+        *owned_dialog_open = true;
+        Ok(Self(owned_dialog_open))
+    }
+}
+
+impl Drop for OwnedModalFlagGuard<'_> {
+    fn drop(&mut self) {
+        *self.0 = false;
+    }
+}
+
+fn with_owned_modal_flag<T>(
+    owned_dialog_open: &mut bool,
+    operation: impl FnOnce() -> T,
+) -> Result<T, OwnedModalError> {
+    let reset = OwnedModalFlagGuard::enter(owned_dialog_open)?;
+    let result = operation();
+    drop(reset);
+    Ok(result)
 }
 
 impl ControlledStallTrigger {
@@ -1575,6 +2032,233 @@ impl ControlledStallTrigger {
 }
 
 impl ProbeApp {
+    fn modal_observer_is_permanently_poisoned(&self) -> bool {
+        #[cfg(test)]
+        if self.injected_modal_observer_poison {
+            return true;
+        }
+        win32_pointer::modal_observer_is_poisoned()
+    }
+
+    fn defer_owned_modal_request(&mut self, request: DeferredOwnedModalRequest) {
+        if self.deferred_owned_modal_request.is_none() {
+            self.deferred_owned_modal_request = Some(request);
+        }
+    }
+
+    fn with_owned_modal<T>(
+        &mut self,
+        operation: impl FnOnce(windows_sys::Win32::Foundation::HWND) -> T,
+    ) -> Result<T, OwnedModalError> {
+        if self.owned_dialog_open {
+            return Err(OwnedModalError::AlreadyOpen);
+        }
+        if self.close_state != CloseState::Open
+            || self.has_active_ime_preedit()
+            || self.direct_input_tracker.active_stroke_count() > 0
+            || self.canvas_tool_gesture_tracker.has_active_gesture()
+            || self.direct_ui_pointer_owners.has_active_contact()
+            || self.canvas_selection_drag_start.is_some()
+            || self.canvas_move_drag_start.is_some()
+            || self.canvas_pan_drag_last.is_some()
+        {
+            return Err(OwnedModalError::ActiveInteraction);
+        }
+        if self.deferred_capture_batch.is_some() {
+            return Err(OwnedModalError::PendingCapture);
+        }
+        if self.modal_native_observer.is_some() {
+            return Err(OwnedModalError::PendingCapture);
+        }
+        {
+            let state = self.probe_state.borrow();
+            if !modal_capture_fence_ready(
+                &self.pending_record_cursor,
+                state.pending_records().len(),
+                state.pending_record_observation_sequences().len(),
+                state.pending_record_modal_ownership().len(),
+                self.deferred_capture_batch.is_some(),
+            ) {
+                return Err(OwnedModalError::PendingCapture);
+            }
+        }
+        let owner = self
+            .window
+            .as_ref()
+            .and_then(raw_window_hwnd)
+            .unwrap_or_default() as windows_sys::Win32::Foundation::HWND;
+        let existing_quarantine = self
+            .direct_ui_pointer_owners
+            .modal_pointer_quarantine_snapshot()
+            .ok_or(OwnedModalError::ObservationUnavailable)?;
+        let observation_sequence = self.probe_state.borrow().observation_sequence_handle();
+        let mut native_observer = ModalNativeObserver::start(
+            owner,
+            self.focused,
+            &existing_quarantine,
+            observation_sequence,
+        )
+        .map_err(|error| match error {
+            ModalNativeObserverError::PendingInput | ModalNativeObserverError::AlreadyActive => {
+                OwnedModalError::PendingCapture
+            }
+            ModalNativeObserverError::OwnerNotFocused => OwnedModalError::ActiveInteraction,
+            ModalNativeObserverError::InvalidOwner
+            | ModalNativeObserverError::WrongThread
+            | ModalNativeObserverError::HookUnavailable
+            | ModalNativeObserverError::ObserverOverflow => OwnedModalError::ObservationUnavailable,
+        })?;
+        if !native_observer.preflight_queue_is_clear() {
+            return Err(OwnedModalError::PendingCapture);
+        }
+        native_observer
+            .begin_dialog()
+            .map_err(|_| OwnedModalError::PendingCapture)?;
+        let start_sequence = self
+            .probe_state
+            .borrow_mut()
+            .begin_modal_observation()
+            .ok_or(OwnedModalError::ObservationUnavailable)?;
+        let modal_guard = OwnedModalFlagGuard::enter(&mut self.owned_dialog_open)?;
+        let operation_result = operation(owner);
+        drop(modal_guard);
+        let fence = self.probe_state.borrow_mut().end_modal_observation();
+        let Some(fence) = fence else {
+            self.mark_project_incomplete(
+                "the pen input order could not be verified; project capture stopped safely"
+                    .to_owned(),
+            );
+            return Err(OwnedModalError::OwnershipBoundaryFailed);
+        };
+        let sequence_range_valid = fence.start_sequence == start_sequence;
+        let records_are_owned = {
+            let state = self.probe_state.borrow();
+            modal_probe_fence_is_owned(&state, &fence)
+        };
+        if !sequence_range_valid || !records_are_owned {
+            self.mark_project_incomplete(
+                "pen input could not be matched to its owner; project capture stopped safely"
+                    .to_owned(),
+            );
+            return Err(OwnedModalError::OwnershipBoundaryFailed);
+        }
+        let (active_pointer_ids, quarantined_pointer_ids) = native_observer.pointer_snapshot();
+        if !self
+            .direct_ui_pointer_owners
+            .reconcile_modal_pointer_ids(&active_pointer_ids, &quarantined_pointer_ids)
+        {
+            self.mark_project_incomplete(
+                "the app could not track the current pen contact; project capture stopped safely"
+                    .to_owned(),
+            );
+            return Err(OwnedModalError::OwnershipBoundaryFailed);
+        }
+        if native_observer.begin_draining().is_err() || native_observer.has_overflowed() {
+            self.mark_project_incomplete(
+                "the app could not finish checking queued pen input; project capture stopped safely"
+                    .to_owned(),
+            );
+            return Err(OwnedModalError::OwnershipBoundaryFailed);
+        }
+        self.modal_native_observer = Some(native_observer);
+        Ok(operation_result)
+    }
+
+    fn show_owned_error(&mut self, title: &str, message: &str) {
+        if let Err(error) =
+            self.with_owned_modal(|owner| project_dialog::show_error(owner, title, message))
+        {
+            self.correction_panel_status = format!("{message} {}", error.status());
+            if matches!(
+                error,
+                OwnedModalError::PendingCapture | OwnedModalError::ActiveInteraction
+            ) {
+                self.defer_owned_modal_request(DeferredOwnedModalRequest::Error {
+                    title: title.to_owned(),
+                    message: message.to_owned(),
+                });
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn sync_modal_pointer_ownership(&mut self) -> bool {
+        if self.modal_observer_is_permanently_poisoned() {
+            self.mark_project_incomplete(
+                "the native input ownership check failed; project capture was stopped safely"
+                    .to_owned(),
+            );
+            self.modal_native_observer.take();
+            return false;
+        }
+        let Some(observer) = self.modal_native_observer.as_ref() else {
+            return true;
+        };
+        let (active_pointer_ids, quarantined_pointer_ids) = observer.pointer_snapshot();
+        let overflowed = observer.has_overflowed();
+        if overflowed
+            || !self
+                .direct_ui_pointer_owners
+                .reconcile_modal_pointer_ids(&active_pointer_ids, &quarantined_pointer_ids)
+        {
+            self.mark_project_incomplete(
+                "the app could not keep track of a pen contact; project capture stopped safely"
+                    .to_owned(),
+            );
+            self.modal_native_observer.take();
+            return false;
+        }
+        true
+    }
+
+    fn advance_modal_observer(&mut self) {
+        if self.modal_native_observer.is_some() {
+            if !self.sync_modal_pointer_ownership() {
+                return;
+            }
+            let barrier_ready = self
+                .modal_native_observer
+                .as_mut()
+                .is_some_and(ModalNativeObserver::poll_queue_barrier);
+            if !barrier_ready {
+                return;
+            }
+            self.modal_native_observer.take();
+            if self.modal_observer_is_permanently_poisoned() {
+                self.mark_project_incomplete(
+                    "the native input hook could not be released safely; project capture was stopped"
+                        .to_owned(),
+                );
+                return;
+            }
+        }
+        self.advance_pending_close_choice_resolution();
+    }
+
+    fn retry_deferred_owned_modal_request(&mut self) {
+        if self.modal_native_observer.is_some()
+            || self.owned_dialog_open
+            || self.pending_close_choice_resolution.is_some()
+            || self.poisoned_close_prompt_pending
+            || self.poisoned_close_recovery_active
+            || self.modal_observer_is_permanently_poisoned()
+        {
+            return;
+        }
+        let Some(request) = self.deferred_owned_modal_request.take() else {
+            return;
+        };
+        match request {
+            DeferredOwnedModalRequest::ProjectDialog { open_existing } => {
+                self.launch_project_window(open_existing);
+            }
+            DeferredOwnedModalRequest::CloseChoice => self.request_close(),
+            DeferredOwnedModalRequest::Error { title, message } => {
+                self.show_owned_error(&title, &message);
+            }
+        }
+    }
+
     fn title(&self) -> String {
         let summary: ProbeSummary = self.probe_state.borrow().summary();
         let capture_state = capture_state(summary);
@@ -1607,9 +2291,13 @@ impl ProbeApp {
             .client_size
             .map(|(width, height)| format!("{width}x{height}"))
             .unwrap_or_else(|| "size unknown".to_owned());
+        let diagnostics_status = self
+            .diagnostics_status
+            .as_ref()
+            .map_or_else(String::new, |status| format!(" | {status}"));
 
         format!(
-            "{STATUS} | {mode_label} | {capture_state} | {timing_state} | {validation_state} | startup issue {latest_startup_issue} | records {} raw direct samples {} valid direct rows {} invalid candidates {} validation anomalies {} public events {} Wintab packets {} uncertain Wintab {} control notifications {} lifecycle {} issues {} | incomplete batches {} latest issue {} latest Wintab issue {:?} | omitted records {} batches {} samples {} | {focus} | client {size}",
+            "{STATUS} | {mode_label} | {capture_state} | {timing_state} | {validation_state} | startup issue {latest_startup_issue}{diagnostics_status} | records {} raw direct samples {} valid direct rows {} invalid candidates {} validation anomalies {} public events {} Wintab packets {} uncertain Wintab {} control notifications {} lifecycle {} issues {} | incomplete batches {} latest issue {} latest Wintab issue {:?} | omitted records {} batches {} samples {} | {focus} | client {size}",
             summary.records_retained,
             summary.samples,
             summary.valid_direct_pen_samples,
@@ -1804,7 +2492,11 @@ impl ProbeApp {
             pending.cancelled = true;
             self.pending_convert = Some(pending);
         } else {
-            if let Some(worker) = self.provider_worker.take() {
+            if self.close_state == CloseState::Open {
+                if let Some(worker) = self.provider_worker.take() {
+                    worker.cancel();
+                }
+            } else if let Some(worker) = self.provider_worker.as_ref() {
                 worker.cancel();
             }
         }
@@ -1920,6 +2612,8 @@ impl ProbeApp {
             editor_row_hit_offsets: Vec::new(),
             action_row: None,
             action_hit_targets: Vec::new(),
+            project_action_row: None,
+            project_action_hit_targets: Vec::new(),
             format_row: None,
             format_hit_targets: Vec::new(),
             scroll_regions: Vec::new(),
@@ -1931,6 +2625,11 @@ impl ProbeApp {
         };
         append_pane_line(&mut layout, "RESULT / CORRECTION".to_owned());
         append_pane_line(&mut layout, "Wheel over text to scroll.".to_owned());
+        let project_action_label = "[New] [Open]";
+        let project_action_row = append_pane_line(&mut layout, project_action_label.to_owned());
+        layout.project_action_row = Some(project_action_row);
+        layout.project_action_hit_targets =
+            project_action_hit_targets(project_action_label, &mut self.pane_text_measurements)?;
         let status_rows = measured_pane_text_rows(
             &self.correction_panel_status,
             text_width,
@@ -2351,40 +3050,28 @@ impl ProbeApp {
         self.pending_convert.is_some() || self.provider_worker.is_some()
     }
 
-    fn set_correction_focus(&mut self, focus: CorrectionPaneFocus) {
+    fn set_correction_focus(&mut self, focus: CorrectionPaneFocus) -> bool {
+        if self.focused_ime_preedit_active() {
+            self.correction_panel_status =
+                "Finish or explicitly cancel the active IME composition before moving the text caret."
+                    .to_owned();
+            self.request_redraw();
+            return false;
+        }
         if focus != CorrectionPaneFocus::CorrectionEditor {
             self.correction_editor_browse_mode = false;
-        }
-        if self.correction_focus != focus {
-            match self.correction_focus {
-                CorrectionPaneFocus::CorrectionEditor => {
-                    if let Some(session) = self.correction_session.as_mut() {
-                        session.cancel_ime_preedit();
-                    }
-                }
-                CorrectionPaneFocus::ProviderConfigPath => {
-                    self.provider_config_path_editor.cancel_preedit();
-                }
-                CorrectionPaneFocus::ProviderId => {
-                    self.provider_id_editor.cancel_preedit();
-                }
-                CorrectionPaneFocus::ExportPath => {
-                    self.export_path_editor.cancel_preedit();
-                }
-                CorrectionPaneFocus::None => {}
-            }
         }
         if focus == CorrectionPaneFocus::CorrectionEditor {
             if self.correction_session.is_none() {
                 self.correction_panel_status = "There is no stored projection to edit.".to_owned();
                 self.request_redraw();
-                return;
+                return false;
             }
             if self.pending_correction.is_some() {
                 self.correction_panel_status =
-                    "Editing is paused until the pending save is acknowledged.".to_owned();
+                    "Editing is paused while the correction is saving.".to_owned();
                 self.request_redraw();
-                return;
+                return false;
             }
             if let Some(session) = self.correction_session.as_mut()
                 && session.prepare_editor_for_edit().is_err()
@@ -2392,7 +3079,7 @@ impl ProbeApp {
                 self.correction_panel_status =
                     "The stored correction text could not be opened for editing.".to_owned();
                 self.request_redraw();
-                return;
+                return false;
             }
         }
         self.correction_focus = focus;
@@ -2406,6 +3093,7 @@ impl ProbeApp {
         if let Some(window) = self.window.as_ref() {
             window.request_redraw();
         }
+        true
     }
 
     fn ensure_correction_editor_caret_visible(&mut self) -> io::Result<()> {
@@ -2956,11 +3644,16 @@ impl ProbeApp {
         let Ok(layout) = self.correction_pane_layout() else {
             return true;
         };
-        if layout.action_row == Some(row) || layout.format_row == Some(row) {
+        if layout.action_row == Some(row)
+            || layout.format_row == Some(row)
+            || layout.project_action_row == Some(row)
+        {
             let action_offset = x
                 .saturating_sub(pane_left)
                 .saturating_sub(CORRECTION_PANE_PADDING_PX);
-            let targets = if layout.action_row == Some(row) {
+            let targets = if layout.project_action_row == Some(row) {
+                &layout.project_action_hit_targets
+            } else if layout.action_row == Some(row) {
                 &layout.action_hit_targets
             } else {
                 &layout.format_hit_targets
@@ -2986,7 +3679,9 @@ impl ProbeApp {
                     .saturating_sub(CORRECTION_PANE_PADDING_PX),
             )
             .unwrap_or_default();
-            self.set_correction_focus(CorrectionPaneFocus::ProviderConfigPath);
+            if !self.set_correction_focus(CorrectionPaneFocus::ProviderConfigPath) {
+                return true;
+            }
             self.provider_config_path_editor
                 .set_cursor_grapheme(cursor.min(self.provider_config_path_editor.grapheme_count()));
             self.update_ime_cursor_area();
@@ -3001,7 +3696,9 @@ impl ProbeApp {
                     .saturating_sub(CORRECTION_PANE_PADDING_PX),
             )
             .unwrap_or_default();
-            self.set_correction_focus(CorrectionPaneFocus::ProviderId);
+            if !self.set_correction_focus(CorrectionPaneFocus::ProviderId) {
+                return true;
+            }
             self.provider_id_editor
                 .set_cursor_grapheme(cursor.min(self.provider_id_editor.grapheme_count()));
             self.update_ime_cursor_area();
@@ -3016,7 +3713,9 @@ impl ProbeApp {
                     .saturating_sub(CORRECTION_PANE_PADDING_PX),
             )
             .unwrap_or_default();
-            self.set_correction_focus(CorrectionPaneFocus::ExportPath);
+            if !self.set_correction_focus(CorrectionPaneFocus::ExportPath) {
+                return true;
+            }
             self.export_path_editor
                 .set_cursor_grapheme(cursor.min(self.export_path_editor.grapheme_count()));
             self.update_ime_cursor_area();
@@ -3027,8 +3726,10 @@ impl ProbeApp {
             .as_ref()
             .is_some_and(|rows| rows.contains(&row))
         {
+            if !self.set_correction_focus(CorrectionPaneFocus::CorrectionEditor) {
+                return true;
+            }
             self.correction_editor_browse_mode = false;
-            self.set_correction_focus(CorrectionPaneFocus::CorrectionEditor);
             if self.correction_focus == CorrectionPaneFocus::CorrectionEditor {
                 let Some(caret) = self.correction_text_caret_at(cursor) else {
                     return true;
@@ -3061,7 +3762,7 @@ impl ProbeApp {
             && self.pending_correction.is_some()
         {
             self.correction_panel_status =
-                "Editing is paused until the pending save is acknowledged.".to_owned();
+                "Editing is paused while the correction is saving.".to_owned();
             self.request_redraw();
             return true;
         }
@@ -3243,22 +3944,9 @@ impl ProbeApp {
                 self.note_editor_result(result);
             }
             Ime::Disabled => {
-                match self.correction_focus {
-                    CorrectionPaneFocus::CorrectionEditor => {
-                        if let Some(session) = self.correction_session.as_mut() {
-                            session.cancel_ime_preedit();
-                        }
-                    }
-                    CorrectionPaneFocus::ProviderConfigPath => {
-                        self.provider_config_path_editor.cancel_preedit();
-                    }
-                    CorrectionPaneFocus::ProviderId => {
-                        self.provider_id_editor.cancel_preedit();
-                    }
-                    CorrectionPaneFocus::ExportPath => {
-                        self.export_path_editor.cancel_preedit();
-                    }
-                    CorrectionPaneFocus::None => {}
+                if self.focused_ime_preedit_active() {
+                    self.correction_panel_status =
+                        "IME composition paused and remains unsaved; refocus to finish it or press Escape to explicitly cancel it.".to_owned();
                 }
                 self.request_redraw();
             }
@@ -3356,6 +4044,13 @@ impl ProbeApp {
     }
 
     fn load_local_provider_from_pane(&mut self) {
+        if self.has_active_ime_preedit() {
+            self.correction_panel_status =
+                "Finish or explicitly cancel the active IME composition before loading provider settings."
+                    .to_owned();
+            self.request_redraw();
+            return;
+        }
         if self.pending_convert.is_some() || self.provider_worker.is_some() {
             self.correction_panel_status =
                 "Load a provider configuration only after the current Convert has ended."
@@ -3396,6 +4091,16 @@ impl ProbeApp {
     }
 
     fn dispatch_pane_action(&mut self, action: CorrectionPaneAction) {
+        if self.close_state != CloseState::Open {
+            return;
+        }
+        if matches!(
+            action,
+            CorrectionPaneAction::NewProject | CorrectionPaneAction::OpenProject
+        ) {
+            self.launch_project_window(action == CorrectionPaneAction::OpenProject);
+            return;
+        }
         if self.deferred_capture_batch.is_some() {
             if self.deferred_pane_actions.len() >= MAX_DEFERRED_PANE_ACTIONS
                 || self.deferred_pane_actions.try_reserve(1).is_err()
@@ -3412,6 +4117,8 @@ impl ProbeApp {
             return;
         }
         match action {
+            CorrectionPaneAction::NewProject => self.launch_project_window(false),
+            CorrectionPaneAction::OpenProject => self.launch_project_window(true),
             CorrectionPaneAction::Convert => self.start_or_cancel_convert(),
             CorrectionPaneAction::Save => self.save_correction(),
             CorrectionPaneAction::Reset => self.reset_correction_draft(),
@@ -3430,6 +4137,185 @@ impl ProbeApp {
             CorrectionPaneAction::TogglePdf => self.toggle_export_format(export::ExportFormat::Pdf),
             CorrectionPaneAction::LoadProviderConfig => self.load_local_provider_from_pane(),
         }
+    }
+
+    fn safe_project_picker_directory(&mut self) -> Option<PathBuf> {
+        match user_data::project_picker_directory() {
+            Ok(directory) => Some(directory),
+            Err(_) => {
+                let message = "Windows could not find a user folder to open the project picker. The current directory was not used.";
+                self.correction_panel_status = message.to_owned();
+                self.show_owned_error("Project location unavailable", message);
+                self.request_redraw();
+                None
+            }
+        }
+    }
+
+    fn launch_project_window(&mut self, open_existing: bool) {
+        if self.has_active_ime_preedit()
+            || self.direct_input_tracker.active_stroke_count() > 0
+            || self.canvas_tool_gesture_tracker.has_active_gesture()
+            || self.direct_ui_pointer_owners.has_active_contact()
+            || self.deferred_capture_batch.is_some()
+            || self.canvas_selection_drag_start.is_some()
+            || self.canvas_move_drag_start.is_some()
+            || self.canvas_pan_drag_last.is_some()
+        {
+            self.correction_panel_status =
+                "Finish the active text composition, pen stroke, or canvas gesture before opening another project. This project remains unchanged.".to_owned();
+            self.defer_owned_modal_request(DeferredOwnedModalRequest::ProjectDialog {
+                open_existing,
+            });
+            self.request_redraw();
+            return;
+        }
+        let directories = user_data::app_directories().ok();
+        let mut cleanup_created_directories = None;
+        let kind = if open_existing {
+            project_dialog::ProjectDialogKind::Open
+        } else {
+            project_dialog::ProjectDialogKind::New
+        };
+        let initial_directory = match directories.as_ref() {
+            Some(directories) if open_existing => {
+                if directories.projects.is_dir() {
+                    directories.projects.clone()
+                } else if directories.root.is_dir() {
+                    directories.root.clone()
+                } else if directories.local_app_data.is_dir() {
+                    directories.local_app_data.clone()
+                } else {
+                    let Some(directory) = self.safe_project_picker_directory() else {
+                        return;
+                    };
+                    directory
+                }
+            }
+            Some(directories) => {
+                let app_root_created_for_dialog = !directories.root.is_dir();
+                let projects_directory_created_for_dialog = !directories.projects.is_dir();
+                if let Err(error) = std::fs::create_dir_all(&directories.projects) {
+                    cleanup_empty_project_dialog_directories(
+                        directories,
+                        projects_directory_created_for_dialog,
+                        app_root_created_for_dialog,
+                    );
+                    self.correction_panel_status = format!(
+                        "The default project folder could not be opened ({error}); choose another user folder."
+                    );
+                    let Some(directory) = self.safe_project_picker_directory() else {
+                        return;
+                    };
+                    directory
+                } else {
+                    cleanup_created_directories = Some((
+                        projects_directory_created_for_dialog,
+                        app_root_created_for_dialog,
+                    ));
+                    directories.projects.clone()
+                }
+            }
+            None => {
+                self.correction_panel_status =
+                    "LocalAppData is unavailable; choose a project folder.".to_owned();
+                let Some(directory) = self.safe_project_picker_directory() else {
+                    return;
+                };
+                directory
+            }
+        };
+        let cleanup_dialog_directories = || {
+            if let (Some(directories), Some((projects_created, root_created))) =
+                (directories.as_ref(), cleanup_created_directories)
+            {
+                cleanup_empty_project_dialog_directories(
+                    directories,
+                    projects_created,
+                    root_created,
+                );
+            }
+        };
+        let dialog_result = match self.with_owned_modal(|owner| {
+            project_dialog::choose_project_path(owner, &initial_directory, kind)
+        }) {
+            Ok(result) => result,
+            Err(error) => {
+                cleanup_dialog_directories();
+                self.correction_panel_status =
+                    format!("Project selection was not opened. {}", error.status());
+                if matches!(
+                    error,
+                    OwnedModalError::PendingCapture | OwnedModalError::ActiveInteraction
+                ) {
+                    self.defer_owned_modal_request(DeferredOwnedModalRequest::ProjectDialog {
+                        open_existing,
+                    });
+                }
+                self.request_redraw();
+                return;
+            }
+        };
+        let selection = match dialog_result {
+            Ok(selection) => selection,
+            Err(error) => {
+                cleanup_dialog_directories();
+                let message = format!("Project selection failed: {error}");
+                self.correction_panel_status = message.clone();
+                self.show_owned_error("Project selection failed", &message);
+                return;
+            }
+        };
+        let Some(request) = project_dialog::project_launch_request(kind, selection) else {
+            cleanup_dialog_directories();
+            return;
+        };
+        let project_path = request.path;
+        let open_existing = request.open_existing;
+        if open_existing
+            && let (Ok(selected), Ok(current)) = (
+                project_path.canonicalize(),
+                self.project_path.canonicalize(),
+            )
+            && selected == current
+        {
+            let message = "This project is already open in the current window.";
+            self.correction_panel_status = message.to_owned();
+            self.show_owned_error("Project already open", message);
+            return;
+        }
+
+        let capture_mode = match self.capture_mode {
+            CaptureMode::DirectWmPointer => "direct",
+            CaptureMode::Wintab => "wintab",
+        };
+        let provider_config = self.provider_config_path_editor.text();
+        let provider_id = self.provider_id_editor.text();
+        let provider_config = (!provider_config.is_empty()).then(|| OsStr::new(provider_config));
+        let provider_id = (!provider_id.is_empty()).then(|| OsStr::new(provider_id));
+        match project_dialog::launch_project_window(
+            &project_path,
+            open_existing,
+            capture_mode,
+            provider_config,
+            provider_id,
+        ) {
+            Ok(child) => {
+                drop(child);
+                self.correction_panel_status = if open_existing {
+                    "Project opened in a new window; this project remains unchanged.".to_owned()
+                } else {
+                    "New project started in a new window; this project remains unchanged."
+                        .to_owned()
+                };
+            }
+            Err(error) => {
+                let message = format!("Could not start a project window: {error}");
+                self.correction_panel_status = message.clone();
+                self.show_owned_error("Could not start project", &message);
+            }
+        }
+        self.request_redraw();
     }
 
     fn toggle_export_format(&mut self, format: export::ExportFormat) {
@@ -3552,6 +4438,7 @@ impl ProbeApp {
                     cancelled: Arc::new(AtomicBool::new(false)),
                     result_receiver: None,
                     worker: None,
+                    completed_result: None,
                 });
                 self.correction_panel_status = if ink_only {
                     format!(
@@ -3664,30 +4551,47 @@ impl ProbeApp {
     }
 
     fn poll_export_worker(&mut self) {
-        let result = self.pending_export.as_ref().and_then(|pending| {
-            pending
-                .result_receiver
-                .as_ref()
-                .map(|receiver| receiver.try_recv())
-        });
-        let Some(result) = result else {
+        let Some(pending) = self.pending_export.as_mut() else {
             return;
         };
-        let result = match result {
-            Ok(result) => result,
-            Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(
-                export::ExportRequestError::Export(export::ExportError::IoFailure),
-            ),
-        };
+        if pending.completed_result.is_none() {
+            let received = pending
+                .result_receiver
+                .as_ref()
+                .map(|receiver| receiver.try_recv());
+            match received {
+                Some(Ok(result)) => pending.completed_result = Some(result),
+                Some(Err(std::sync::mpsc::TryRecvError::Empty)) | None => return,
+                Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                    pending.completed_result = Some(Err(export::ExportRequestError::Export(
+                        export::ExportError::IoFailure,
+                    )));
+                }
+            }
+        }
+        if pending
+            .worker
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
+        {
+            return;
+        }
+        let worker_panicked = self
+            .pending_export
+            .as_mut()
+            .and_then(|pending| pending.worker.take())
+            .is_some_and(|worker| worker.join().is_err());
         let mut pending = self
             .pending_export
             .take()
             .expect("export result has an owner");
-        let worker_panicked = pending
-            .worker
-            .take()
-            .is_some_and(|worker| worker.join().is_err());
+        let result =
+            pending
+                .completed_result
+                .take()
+                .unwrap_or(Err(export::ExportRequestError::Export(
+                    export::ExportError::IoFailure,
+                )));
         let selected_formats = pending.formats.selected_names();
         self.correction_panel_status = if worker_panicked {
             "Export worker stopped unexpectedly; existing files were preserved.".to_owned()
@@ -3803,14 +4707,26 @@ impl ProbeApp {
         if pending.enqueued {
             return;
         }
+        if self.deferred_capture_batch.is_some() {
+            self.correction_panel_status =
+                "Correction save is waiting for the earlier captured pen batch to commit."
+                    .to_owned();
+            self.request_redraw();
+            return;
+        }
+        let batch_id = pending.batch_id;
+        let correction = (*pending.correction).clone();
         let Some(writer) = self.project_writer.as_mut() else {
+            self.pending_correction = None;
+            if self.close_state == CloseState::AwaitingCorrectionSave {
+                self.close_state = CloseState::Open;
+                self.close_after_correction_ack = false;
+            }
             self.correction_panel_status =
                 "Project writer is unavailable; draft remains editable.".to_owned();
             self.request_redraw();
             return;
         };
-        let batch_id = pending.batch_id;
-        let correction = (*pending.correction).clone();
         match writer.try_append_region_correction(
             batch_id,
             correction,
@@ -3821,7 +4737,7 @@ impl ProbeApp {
                     pending.enqueued = true;
                 }
                 self.correction_panel_status =
-                    "Correction queued; waiting for durable journal acknowledgement.".to_owned();
+                    "Saving the correction; wait for it to finish.".to_owned();
             }
             Err(CorrectionQueueError::QueueFull(returned)) => {
                 if let Some(pending) = self.pending_correction.as_mut() {
@@ -3833,6 +4749,10 @@ impl ProbeApp {
             }
             Err(CorrectionQueueError::WorkerStopped) => {
                 self.pending_correction = None;
+                if self.close_state == CloseState::AwaitingCorrectionSave {
+                    self.close_state = CloseState::Open;
+                    self.close_after_correction_ack = false;
+                }
                 self.correction_panel_status =
                     "Project writer stopped; the correction draft remains unsaved.".to_owned();
             }
@@ -3844,6 +4764,13 @@ impl ProbeApp {
         if self.pending_correction.is_some() {
             self.correction_panel_status =
                 "Reset is unavailable while a save is pending.".to_owned();
+        } else if self
+            .correction_session
+            .as_ref()
+            .is_some_and(|session| session.editor().has_preedit())
+        {
+            self.correction_panel_status =
+                "Finish or explicitly cancel the active IME composition before Reset.".to_owned();
         } else if let Some(session) = self.correction_session.as_mut() {
             match session.reset() {
                 Ok(()) => {
@@ -3870,6 +4797,438 @@ impl ProbeApp {
         } else {
             self.correction_panel_status = "There is no correction draft to cancel.".to_owned();
         }
+        self.request_redraw();
+    }
+
+    fn has_active_ime_preedit(&self) -> bool {
+        self.correction_session
+            .as_ref()
+            .is_some_and(|session| session.editor().has_preedit())
+            || self.provider_config_path_editor.has_preedit()
+            || self.provider_id_editor.has_preedit()
+            || self.export_path_editor.has_preedit()
+    }
+
+    fn discard_close_draft_and_preedit(&mut self) {
+        if let Some(session) = self.correction_session.as_mut() {
+            session.cancel_ime_preedit();
+            session.cancel();
+        }
+        self.provider_config_path_editor.cancel_preedit();
+        self.provider_id_editor.cancel_preedit();
+        self.export_path_editor.cancel_preedit();
+    }
+
+    fn request_close(&mut self) {
+        if self.close_state != CloseState::Open {
+            self.correction_panel_status =
+                "The requested correction save or project shutdown is still in progress."
+                    .to_owned();
+            self.request_redraw();
+            return;
+        }
+        if self.pending_close_choice_resolution.is_some() {
+            self.defer_close_resolution_until_input_is_saved();
+            return;
+        }
+        match close_prompt_mode(self.modal_observer_is_permanently_poisoned()) {
+            ClosePromptMode::PoisonedCloseRecovery => {
+                self.request_poisoned_close_recovery();
+                return;
+            }
+            ClosePromptMode::GuardedOwnedModal => {}
+        }
+        if self.modal_native_observer.is_some() {
+            self.defer_owned_modal_request(DeferredOwnedModalRequest::CloseChoice);
+            self.correction_panel_status =
+                "Release the pen; closing will continue after the current stroke ends.".to_owned();
+            self.request_redraw();
+            return;
+        }
+        if self.direct_input_tracker.active_stroke_count() > 0
+            || self.canvas_tool_gesture_tracker.has_active_gesture()
+            || self.direct_ui_pointer_owners.has_active_contact()
+            || self.canvas_selection_drag_start.is_some()
+            || self.canvas_move_drag_start.is_some()
+            || self.canvas_pan_drag_last.is_some()
+        {
+            self.correction_panel_status =
+                "Finish the active pen or canvas gesture before closing; raw input remains in this project.".to_owned();
+            self.defer_owned_modal_request(DeferredOwnedModalRequest::CloseChoice);
+            self.request_redraw();
+            return;
+        }
+        if self.has_active_ime_preedit() {
+            self.correction_panel_status =
+                "Finish or explicitly cancel the active IME composition before closing; it was not committed or discarded."
+                    .to_owned();
+            self.defer_owned_modal_request(DeferredOwnedModalRequest::CloseChoice);
+            self.request_redraw();
+            return;
+        }
+        let draft_is_dirty = self
+            .correction_session
+            .as_ref()
+            .is_some_and(CorrectionSession::is_dirty);
+        let has_preedit = false;
+        let plan = close_request_plan(
+            self.deferred_capture_batch.is_some(),
+            self.pending_correction.is_some(),
+            draft_is_dirty,
+            has_preedit,
+        );
+        match plan {
+            CloseRequestPlan::WaitForCapturedBatch => {
+                self.correction_panel_status =
+                    "Saving captured pen data; try closing again when the save finishes."
+                        .to_owned();
+                self.defer_owned_modal_request(DeferredOwnedModalRequest::CloseChoice);
+                self.request_redraw();
+                return;
+            }
+            CloseRequestPlan::WaitForCorrectionWrite => {
+                self.correction_panel_status =
+                    "A correction save is still running. Close again after it finishes.".to_owned();
+                self.defer_owned_modal_request(DeferredOwnedModalRequest::CloseChoice);
+                self.request_redraw();
+                return;
+            }
+            CloseRequestPlan::BeginShutdown => {
+                self.begin_confirmed_shutdown();
+                return;
+            }
+            CloseRequestPlan::AskForChoice => {}
+        }
+
+        let message = "Save the correction? Yes saves committed text, No discards the draft, and Cancel keeps the project open.";
+        let close_choice =
+            match self.with_owned_modal(|owner| project_dialog::ask_close_choice(owner, message)) {
+                Ok(choice) => choice,
+                Err(error) => {
+                    self.correction_panel_status = error.status().to_owned();
+                    if matches!(
+                        error,
+                        OwnedModalError::PendingCapture | OwnedModalError::ActiveInteraction
+                    ) {
+                        self.defer_owned_modal_request(DeferredOwnedModalRequest::CloseChoice);
+                    }
+                    self.request_redraw();
+                    return;
+                }
+            };
+        let resolution = resolve_close_choice(close_choice, draft_is_dirty, has_preedit);
+        if self.modal_native_observer.is_some() && resolution != CloseChoiceResolution::Cancel {
+            self.pending_close_choice_resolution = Some(resolution);
+            self.correction_panel_status =
+                "Waiting for the current pen stroke to finish before closing.".to_owned();
+            self.request_redraw();
+            return;
+        }
+        self.apply_close_choice_resolution(resolution);
+    }
+
+    fn request_poisoned_close_recovery(&mut self) {
+        if self.project_incomplete_reason.is_none() {
+            self.mark_project_incomplete(
+                "pen capture stopped after an input safety check failed".to_owned(),
+            );
+        }
+        self.poisoned_close_prompt_pending = true;
+        self.modal_native_observer.take();
+        self.correction_panel_status =
+            "Pen capture stopped after an input safety failure. This project is incomplete; previously saved input is kept, but some recent input may be missing."
+                .to_owned();
+        self.request_redraw();
+        self.advance_poisoned_close_recovery();
+    }
+
+    fn advance_poisoned_close_recovery(&mut self) {
+        if !self.modal_observer_is_permanently_poisoned() {
+            return;
+        }
+        let confirmed_resolution_is_pending = self.pending_close_choice_resolution.is_some();
+        if !confirmed_resolution_is_pending
+            && (!self.poisoned_close_prompt_pending || self.owned_dialog_open)
+        {
+            return;
+        }
+        self.modal_native_observer.take();
+        if confirmed_resolution_is_pending {
+            self.poisoned_close_prompt_pending = false;
+            self.poisoned_close_recovery_active = true;
+        }
+        self.drain_project_writer_acks();
+        self.retry_pending_correction();
+        if self.deferred_capture_batch.is_some() {
+            if self.project_writer.is_none() {
+                self.correction_panel_status =
+                    "The project writer is unavailable; queued pen data is held in memory and the project must stay open."
+                        .to_owned();
+                self.request_redraw();
+                return;
+            }
+            self.try_send_deferred_capture_batch();
+        }
+        if self.project_writer_stopped_with_deferred_batch {
+            self.correction_panel_status =
+                "The project writer stopped; queued pen data is held in memory and the project must stay open."
+                    .to_owned();
+            self.request_redraw();
+            return;
+        }
+        if !poisoned_close_prompt_ready(
+            self.modal_observer_is_permanently_poisoned(),
+            self.owned_dialog_open,
+            self.deferred_capture_batch.is_some(),
+            self.pending_correction.is_some(),
+        ) {
+            self.correction_panel_status =
+                "Saving captured input before closing; this project remains incomplete.".to_owned();
+            self.request_redraw();
+            return;
+        }
+        if confirmed_resolution_is_pending {
+            self.advance_pending_close_choice_resolution();
+            return;
+        }
+
+        let has_dirty_correction = self
+            .correction_session
+            .as_ref()
+            .is_some_and(CorrectionSession::is_dirty);
+        let has_ime_preedit = self.has_active_ime_preedit();
+        if !has_dirty_correction && !has_ime_preedit {
+            self.poisoned_close_prompt_pending = false;
+            self.poisoned_close_recovery_active = true;
+            self.pending_close_choice_resolution = Some(CloseChoiceResolution::BeginShutdown);
+            self.advance_pending_close_choice_resolution();
+            return;
+        }
+
+        let injected_choice: Option<project_dialog::CloseChoice> = {
+            #[cfg(test)]
+            {
+                self.poisoned_close_choice_override.take()
+            }
+            #[cfg(not(test))]
+            {
+                None
+            }
+        };
+        let choice_result = if let Some(choice) = injected_choice {
+            Ok(choice)
+        } else {
+            let Some(owner) = self
+                .window
+                .as_ref()
+                .and_then(raw_window_hwnd)
+                .map(|hwnd| hwnd as windows_sys::Win32::Foundation::HWND)
+                .filter(|hwnd| *hwnd != 0)
+            else {
+                self.poisoned_close_prompt_pending = false;
+                self.correction_panel_status =
+                    "The project window is unavailable; the incomplete project remains open."
+                        .to_owned();
+                self.request_redraw();
+                return;
+            };
+
+            // This path is reachable only after the permanent poison bit has
+            // stopped capture; no later modal scope can re-enable it.
+            let message = "Pen capture stopped after an input safety failure. This project is incomplete; previously saved pen input is kept, but some recent input may be missing. Save correction text, discard the text draft, or cancel to keep the project open.";
+            with_owned_modal_flag(&mut self.owned_dialog_open, || {
+                project_dialog::ask_close_choice(owner, message)
+            })
+        };
+        let choice = match choice_result {
+            Ok(choice) => choice,
+            Err(error) => {
+                self.poisoned_close_prompt_pending = false;
+                self.correction_panel_status = error.status().to_owned();
+                self.request_redraw();
+                return;
+            }
+        };
+
+        self.poisoned_close_prompt_pending = false;
+        let resolution =
+            resolve_poisoned_close_choice(choice, has_dirty_correction, has_ime_preedit);
+        if resolution == CloseChoiceResolution::Cancel {
+            self.poisoned_close_recovery_active = false;
+            self.correction_panel_status =
+                "The incomplete project remains open. Your correction draft and previously saved input were left unchanged; some recent input may be missing."
+                    .to_owned();
+            self.request_redraw();
+            return;
+        }
+        self.poisoned_close_recovery_active = true;
+        self.pending_close_choice_resolution = Some(resolution);
+        self.advance_pending_close_choice_resolution();
+    }
+
+    fn close_has_active_contact(&self) -> bool {
+        self.direct_input_tracker.active_stroke_count() > 0
+            || self.canvas_tool_gesture_tracker.has_active_gesture()
+            || self.direct_ui_pointer_owners.has_active_contact()
+            || self.canvas_selection_drag_start.is_some()
+            || self.canvas_move_drag_start.is_some()
+            || self.canvas_pan_drag_last.is_some()
+    }
+
+    fn close_resolution_can_advance(&self) -> bool {
+        if self.poisoned_close_recovery_active {
+            return self.deferred_capture_batch.is_none() && self.pending_correction.is_none();
+        }
+        if self.modal_observer_is_permanently_poisoned() {
+            return false;
+        }
+        let has_active_contact = self.close_has_active_contact();
+        let state = self.probe_state.borrow();
+        close_resolution_transition_ready(
+            &self.pending_record_cursor,
+            state.pending_records().len(),
+            state.pending_record_observation_sequences().len(),
+            state.pending_record_modal_ownership().len(),
+            self.deferred_capture_batch.is_some(),
+            has_active_contact,
+        )
+    }
+
+    fn defer_close_resolution_until_input_is_saved(&mut self) {
+        self.correction_panel_status = if self.modal_observer_is_permanently_poisoned() {
+            "Pen input could not be checked safely; keep the project open and restart the app."
+                .to_owned()
+        } else if self.close_has_active_contact() {
+            "Release the pen or finish the current gesture; closing will continue afterward."
+                .to_owned()
+        } else {
+            "Saving captured input before closing.".to_owned()
+        };
+        self.request_redraw();
+    }
+
+    fn advance_pending_close_choice_resolution(&mut self) {
+        if self.modal_native_observer.is_some() {
+            return;
+        }
+        let Some(resolution) = self.pending_close_choice_resolution else {
+            return;
+        };
+        if resolution != CloseChoiceResolution::Cancel && !self.close_resolution_can_advance() {
+            self.defer_close_resolution_until_input_is_saved();
+            return;
+        }
+        self.pending_close_choice_resolution = None;
+        self.apply_close_choice_resolution(resolution);
+    }
+
+    fn apply_close_choice_resolution(&mut self, resolution: CloseChoiceResolution) {
+        if resolution != CloseChoiceResolution::Cancel && !self.close_resolution_can_advance() {
+            self.pending_close_choice_resolution = Some(resolution);
+            self.defer_close_resolution_until_input_is_saved();
+            return;
+        }
+        if resolution != CloseChoiceResolution::Cancel {
+            let _ = self.flush_pending_records();
+        }
+        match resolution {
+            CloseChoiceResolution::Cancel => return,
+            CloseChoiceResolution::RequireImeResolution => {
+                self.correction_panel_status =
+                    "Finish or cancel the active IME composition before saving. It was not committed or discarded.".to_owned();
+                self.request_redraw();
+                return;
+            }
+            CloseChoiceResolution::Save => {
+                self.close_after_correction_ack = true;
+                self.pause_input_for_close();
+                if self.poisoned_close_recovery_active && self.deferred_capture_batch.is_some() {
+                    self.pending_close_choice_resolution = Some(CloseChoiceResolution::Save);
+                    self.correction_panel_status =
+                        "Saving captured input before saving the correction.".to_owned();
+                    self.request_redraw();
+                    return;
+                }
+                self.save_correction();
+                if self.pending_correction.is_none() {
+                    self.close_state = CloseState::Open;
+                    self.close_after_correction_ack = false;
+                }
+                self.request_redraw();
+                return;
+            }
+            CloseChoiceResolution::Discard => self.discard_close_draft_and_preedit(),
+            CloseChoiceResolution::BeginShutdown => {
+                self.begin_confirmed_shutdown();
+                return;
+            }
+        }
+        self.begin_confirmed_shutdown();
+    }
+
+    fn pause_input_for_close(&mut self) {
+        if self.close_state == CloseState::Open {
+            self.process_pending_project_capture();
+        }
+        self.close_state = CloseState::AwaitingCorrectionSave;
+        self.cancel_export();
+        self.cancel_convert("Convert canceled when the project is closing".to_owned());
+        if let Some(worker) = self.provider_worker.as_ref() {
+            worker.cancel();
+        }
+        self.interrupt_active_canvas_strokes(StrokeInterruptionReason::ProcessEndedWithoutPenUp);
+        self.canvas_tool_gesture_tracker.cancel_all();
+        self.correction_panel_status =
+            "Saving the correction; the project remains open until the save finishes.".to_owned();
+        if let Some(window) = self.window.as_ref() {
+            window.request_redraw();
+        }
+    }
+
+    fn begin_confirmed_shutdown(&mut self) {
+        if self.close_state == CloseState::Draining
+            || self.close_state == CloseState::FinishingProject
+            || self.close_state == CloseState::Complete
+        {
+            return;
+        }
+        if self.modal_native_observer.is_some() {
+            self.defer_owned_modal_request(DeferredOwnedModalRequest::CloseChoice);
+            self.correction_panel_status =
+                "Release the pen; closing will continue after the current stroke ends.".to_owned();
+            self.request_redraw();
+            return;
+        }
+        if self.close_state == CloseState::Open {
+            self.process_pending_project_capture();
+            if !self.close_resolution_can_advance() {
+                self.pending_close_choice_resolution = Some(CloseChoiceResolution::BeginShutdown);
+                self.defer_close_resolution_until_input_is_saved();
+                return;
+            }
+        }
+        self.close_state = CloseState::Draining;
+        self.close_after_correction_ack = false;
+        self.cancel_export();
+        self.cancel_convert("Convert canceled when the project closed".to_owned());
+        if let Some(worker) = self.provider_worker.as_ref() {
+            worker.cancel();
+        }
+        self.interrupt_active_canvas_strokes(StrokeInterruptionReason::ProcessEndedWithoutPenUp);
+        self.canvas_tool_gesture_tracker.cancel_all();
+        if let Some(window) = self.window.as_ref() {
+            window.set_ime_allowed(false);
+            window.set_visible(false);
+        }
+        self.record_application_lifecycle(
+            LifecycleEventKind::WindowCloseRequested,
+            None,
+            None,
+            None,
+            None,
+        );
+        self.canvas_status =
+            "Closing after confirmed save/discard; durable project writes are draining.".to_owned();
         self.request_redraw();
     }
 
@@ -4334,15 +5693,26 @@ impl ProbeApp {
     }
 
     fn flush_pending_records(&mut self) -> bool {
+        if !modal_canonical_capture_permitted(self.owned_dialog_open) {
+            return true;
+        }
         if self.session_writer_failed {
-            return false;
+            self.clear_pending_diagnostic_records();
+            return true;
+        }
+        if self.session_writer.is_none() {
+            self.note_diagnostics_failure(
+                SessionOutputStage::CreateFile,
+                "diagnostic TSV is unavailable; canonical project capture continues",
+            );
+            return true;
         }
         let result = {
             let state = self.probe_state.borrow();
-            match self.session_writer.as_mut() {
-                Some(writer) => writer.write_records(state.pending_records()),
-                None => return false,
-            }
+            self.session_writer
+                .as_mut()
+                .expect("diagnostic writer presence checked")
+                .write_records(state.pending_records())
         };
         match result {
             Ok(()) => {
@@ -4353,18 +5723,49 @@ impl ProbeApp {
                 true
             }
             Err(error) => {
-                self.session_writer_failed = true;
-                self.probe_state
-                    .borrow_mut()
-                    .mark_session_output_failed(error.stage);
-                self.startup_error = Some(format!("local session output failed: {error}"));
-                eprintln!("{}", self.startup_error.as_deref().unwrap_or_default());
-                false
+                let message = format!(
+                    "diagnostic TSV failed at {:?}; canonical project capture continues",
+                    error.stage
+                );
+                self.note_diagnostics_failure(error.stage, &message);
+                true
             }
         }
     }
 
+    fn clear_pending_diagnostic_records(&mut self) {
+        self.probe_state
+            .borrow_mut()
+            .clear_pending_records_after_write();
+        self.pending_record_cursor.reset_after_buffer_clear();
+    }
+
+    fn note_diagnostics_failure(&mut self, stage: SessionOutputStage, message: &str) {
+        if self.diagnostics_status.is_none() {
+            self.diagnostics_status = Some(message.to_owned());
+            self.probe_state
+                .borrow_mut()
+                .record_session_output_failure(stage);
+            eprintln!("DIAGNOSTICS INCOMPLETE: {message}");
+            if let Some(window) = self.window.as_ref() {
+                window.request_redraw();
+            }
+        }
+        self.session_writer_failed = true;
+        self.clear_pending_diagnostic_records();
+    }
+
     fn write_runtime_metadata(&mut self) -> bool {
+        if self.session_writer_failed {
+            return true;
+        }
+        if self.session_writer.is_none() {
+            self.note_diagnostics_failure(
+                SessionOutputStage::CreateFile,
+                "diagnostic TSV is unavailable; canonical project capture continues",
+            );
+            return true;
+        }
         let summary = self.probe_state.borrow().summary();
         let wintab = self.wintab.borrow();
         let wintab_status = wintab.status();
@@ -4405,21 +5806,25 @@ impl ProbeApp {
                 summary.validation_anomaly_samples.to_string(),
             ),
         ];
-        let result = match self.session_writer.as_mut() {
-            Some(writer) => entries
+        drop(wintab);
+        let result = {
+            let writer = self
+                .session_writer
+                .as_mut()
+                .expect("diagnostic writer presence checked");
+            entries
                 .iter()
-                .try_for_each(|(key, value)| writer.write_metadata(key, value)),
-            None => return false,
+                .try_for_each(|(key, value)| writer.write_metadata(key, value))
         };
         match result {
             Ok(()) => true,
             Err(error) => {
-                self.session_writer_failed = true;
-                self.probe_state
-                    .borrow_mut()
-                    .mark_session_output_failed(error.stage);
-                self.startup_error = Some(format!("local session metadata write failed: {error}"));
-                false
+                let message = format!(
+                    "diagnostic TSV metadata failed at {:?}; canonical project capture continues",
+                    error.stage
+                );
+                self.note_diagnostics_failure(error.stage, &message);
+                true
             }
         }
     }
@@ -4714,6 +6119,7 @@ impl ProbeApp {
                         .as_ref()
                         .is_some_and(|pending| pending.batch_id == batch_id && pending.enqueued);
                     if matches_pending {
+                        let mut saved_exactly = false;
                         let saved_correction = match record.event {
                             JournalEvent::RegionCorrection { correction, .. } => Some(*correction),
                             _ => None,
@@ -4730,20 +6136,36 @@ impl ProbeApp {
                                 })
                             });
                             if acknowledged {
+                                saved_exactly = true;
                                 self.pending_correction = None;
                                 self.correction_panel_status =
                                     "Correction durably saved for this projection.".to_owned();
                             } else {
                                 self.mark_project_incomplete(
-                                    "durable correction acknowledgement did not match the frozen draft"
+                                    "the saved correction did not match the frozen draft"
                                         .to_owned(),
                                 );
                             }
                         } else {
                             self.pending_correction = None;
                             self.correction_panel_status =
-                                "Correction acknowledgement did not match; the draft remains unsaved."
+                                "The saved correction did not match; the draft remains unsaved."
                                     .to_owned();
+                        }
+                        if self.close_state == CloseState::AwaitingCorrectionSave {
+                            if self.close_after_correction_ack && saved_exactly {
+                                self.begin_confirmed_shutdown();
+                            } else {
+                                self.close_state = CloseState::Open;
+                                self.close_after_correction_ack = false;
+                                self.correction_panel_status = if saved_exactly {
+                                    "Correction saved. Close again to shut down the project."
+                                        .to_owned()
+                                } else {
+                                    "Correction was not saved; the project remains open for recovery."
+                                        .to_owned()
+                                };
+                            }
                         }
                         self.request_redraw();
                     }
@@ -4769,10 +6191,16 @@ impl ProbeApp {
                         self.correction_panel_status =
                             "Correction was stale or invalid; the draft is retained and can be copied or edited.".to_owned();
                     }
+                    if self.close_state == CloseState::AwaitingCorrectionSave {
+                        self.close_state = CloseState::Open;
+                        self.close_after_correction_ack = false;
+                    }
                     self.request_redraw();
                 }
                 ProjectWriterAck::Finished(result) => {
-                    if let Err(error) = result {
+                    if self.close_state == CloseState::FinishingProject {
+                        self.project_finish_result = Some(result);
+                    } else if let Err(error) = result {
                         self.startup_error = Some(format!("project finalization failed: {error}"));
                     }
                 }
@@ -4920,7 +6348,10 @@ impl ProbeApp {
         let provider_poll =
             if self.pending_convert.as_ref().is_some_and(|pending| {
                 matches!(&pending.phase, PendingConvertPhase::ProviderRunning)
-            }) {
+            }) || (self.close_state != CloseState::Open
+                && self.pending_convert.is_none()
+                && self.provider_worker.is_some())
+            {
                 self.provider_worker
                     .as_ref()
                     .map(ProviderWorkerHandle::try_receive)
@@ -4928,7 +6359,11 @@ impl ProbeApp {
                 None
             };
         if let Some(provider_poll) = provider_poll {
-            self.handle_provider_poll(provider_poll);
+            if self.pending_convert.is_some() {
+                self.handle_provider_poll(provider_poll);
+            } else if !matches!(provider_poll, ProviderWorkerPoll::Pending) {
+                self.provider_worker = None;
+            }
         }
     }
 
@@ -5571,6 +7006,12 @@ impl ProbeApp {
     }
 
     fn try_send_deferred_capture_batch(&mut self) {
+        if self.project_writer_stopped_with_deferred_batch {
+            return;
+        }
+        if !modal_canonical_capture_permitted(self.owned_dialog_open) {
+            return;
+        }
         let Some((batch_id, last_message_sequence, events)) = self.deferred_capture_batch.take()
         else {
             return;
@@ -5616,10 +7057,20 @@ impl ProbeApp {
             }) => {
                 self.deferred_pane_actions.clear();
                 let omitted_samples = direct_capture_sample_count(&events);
-                self.mark_project_incomplete(format!(
-                    "project writer stopped before queued batch {stopped_batch_id} committed; {} events and {omitted_samples} samples remain unwritten",
-                    events.len()
-                ));
+                if self.poisoned_close_prompt_pending || self.poisoned_close_recovery_active {
+                    let retained_events = events.len();
+                    self.deferred_capture_batch =
+                        Some((stopped_batch_id, last_message_sequence, events));
+                    self.project_writer_stopped_with_deferred_batch = true;
+                    self.mark_project_incomplete(format!(
+                        "project writer stopped before queued batch {stopped_batch_id} committed; {retained_events} events and {omitted_samples} samples remain held in memory"
+                    ));
+                } else {
+                    self.mark_project_incomplete(format!(
+                        "project writer stopped before queued batch {stopped_batch_id} committed; {} events and {omitted_samples} samples remain unwritten",
+                        events.len()
+                    ));
+                }
             }
             Err(ProjectQueueError::QueueFull | ProjectQueueError::WorkerStopped) => {
                 self.deferred_pane_actions.clear();
@@ -5631,6 +7082,14 @@ impl ProbeApp {
     }
 
     fn process_pending_project_capture(&mut self) {
+        if self.close_state != CloseState::Open
+            || !modal_canonical_capture_permitted(self.owned_dialog_open)
+        {
+            return;
+        }
+        if !self.sync_modal_pointer_ownership() {
+            return;
+        }
         self.drain_project_writer_acks();
         self.retry_pending_correction();
         if self.deferred_capture_batch.is_some() {
@@ -5680,7 +7139,20 @@ impl ProbeApp {
         let mut conversion_error = None;
         {
             let state = self.probe_state.borrow();
-            for record in &state.pending_records()[new_range] {
+            for index in new_range {
+                if state.pending_record_is_modal_owned(index) {
+                    continue;
+                }
+                let record = &state.pending_records()[index];
+                if let ProbeRecord::Lifecycle(lifecycle) = record
+                    && lifecycle.kind != LifecycleEventKind::DirectPointerCaptureChanged
+                    && lifecycle.pointer_id_raw.is_some_and(|pointer_id| {
+                        self.direct_ui_pointer_owners
+                            .has_modal_pointer_id(pointer_id)
+                    })
+                {
+                    continue;
+                }
                 match record {
                     ProbeRecord::DirectPenHistory(batch)
                         if capture_mode == CaptureMode::DirectWmPointer
@@ -5699,6 +7171,10 @@ impl ProbeApp {
                                     .to_owned(),
                             );
                             break;
+                        }
+                        if ui_route == DirectUiPointerRoute::ModalOwned {
+                            last_message_sequence = batch.message_sequence;
+                            continue;
                         }
                         if let Some(action) = completed_action {
                             if pane_actions.len() >= MAX_DEFERRED_PANE_ACTIONS
@@ -5832,6 +7308,18 @@ impl ProbeApp {
                             }
                         }
                     }
+                    ProbeRecord::MessageIssue {
+                        message_sequence,
+                        message_kind: Some(PointerMessageKind::Up),
+                        pointer_id: Some(pointer_id),
+                        ..
+                    } if *message_sequence > prior_message_sequence
+                        && self
+                            .direct_ui_pointer_owners
+                            .release_modal_pointer_id(*pointer_id) =>
+                    {
+                        last_message_sequence = *message_sequence;
+                    }
                     _ => {}
                 }
             }
@@ -5911,6 +7399,9 @@ impl ProbeApp {
     }
 
     fn finish_project_writer(&mut self) -> Result<(), String> {
+        if self.project_writer.is_none() {
+            return Ok(());
+        }
         self.project_generation = self.project_generation.saturating_add(1);
         self.cancel_stale_export();
         self.cancel_convert("Convert canceled when the project closed".to_owned());
@@ -5935,8 +7426,7 @@ impl ProbeApp {
         }
         if self.pending_correction.take().is_some() {
             self.mark_project_incomplete(
-                "shutdown ended before the requested correction received a durable acknowledgement"
-                    .to_owned(),
+                "shutdown stopped before the requested correction was confirmed saved".to_owned(),
             );
         }
         if let Some((batch_id, _, events)) = self.deferred_capture_batch.take() {
@@ -5966,6 +7456,90 @@ impl ProbeApp {
             self.app_clock_origin.elapsed().as_nanos(),
             finalization_reason,
         )
+    }
+
+    fn project_finalization_reason(&self) -> Option<String> {
+        match (
+            self.project_incomplete_reason.clone(),
+            self.project_recovery_note.clone(),
+        ) {
+            (Some(incomplete), Some(recovery)) => {
+                Some(format!("{incomplete}; recovery: {recovery}"))
+            }
+            (Some(incomplete), None) => Some(incomplete),
+            (None, Some(recovery)) => Some(recovery),
+            (None, None) => None,
+        }
+    }
+
+    fn advance_async_close(&mut self, event_loop: &ActiveEventLoop) {
+        if self.close_state == CloseState::Draining {
+            if self.pending_convert.is_some()
+                || self.provider_worker.is_some()
+                || self.pending_export.is_some()
+                || self.pending_correction.is_some()
+                || self.deferred_capture_batch.is_some()
+                || provider_protocol::provider_worker_threads_active()
+            {
+                return;
+            }
+            let app_arrival_elapsed_ns = self.app_clock_origin.elapsed().as_nanos();
+            let finalization_reason = self.project_finalization_reason();
+            let Some(writer) = self.project_writer.as_mut() else {
+                self.startup_error =
+                    Some("project writer was unavailable during confirmed shutdown".to_owned());
+                self.close_state = CloseState::Complete;
+                event_loop.exit();
+                return;
+            };
+            match writer.try_start_finish(app_arrival_elapsed_ns, finalization_reason) {
+                Ok(()) => {
+                    self.close_state = CloseState::FinishingProject;
+                }
+                Err(ProjectQueueError::QueueFull) => return,
+                Err(ProjectQueueError::WorkerStopped | ProjectQueueError::Stopped { .. }) => {
+                    self.project_finish_result =
+                        Some(Err("project writer stopped before finalization".to_owned()));
+                    self.close_state = CloseState::FinishingProject;
+                }
+                Err(ProjectQueueError::Backpressure { .. }) => return,
+            }
+        }
+
+        if self.close_state != CloseState::FinishingProject {
+            return;
+        }
+        let joined = self
+            .project_writer
+            .as_mut()
+            .and_then(ProjectWriterHandle::join_if_finished);
+        let Some(joined) = joined else {
+            return;
+        };
+        if self.project_finish_result.is_none() {
+            self.drain_project_writer_acks();
+        }
+        if self.project_finish_result.is_none() {
+            let message =
+                joined.as_ref().err().cloned().unwrap_or_else(|| {
+                    "project writer stopped before confirming shutdown".to_owned()
+                });
+            self.startup_error = Some(format!("project journal remains partial: {message}"));
+            self.project_writer = None;
+            self.close_state = CloseState::Complete;
+            event_loop.exit();
+            return;
+        }
+        let finish_result = self
+            .project_finish_result
+            .take()
+            .unwrap_or_else(|| Err("project writer did not confirm finalization".to_owned()));
+        if let Err(error) = finish_result.and(joined) {
+            self.startup_error = Some(format!("project journal remains partial: {error}"));
+        }
+        self.project_writer = None;
+        self.close_state = CloseState::Complete;
+        event_loop.exit();
     }
 
     fn cancel_and_join_preparation_for_shutdown(&mut self) {
@@ -6003,6 +7577,19 @@ impl ProbeApp {
         self.canvas_viewport
             .stroke_view_frame(origin, self.canvas_dpi_scale_factor)
             .map_err(|error| format!("invalid current canvas transform: {error:?}"))
+    }
+}
+
+fn cleanup_empty_project_dialog_directories(
+    directories: &user_data::AppDirectories,
+    projects_directory_created: bool,
+    app_root_created: bool,
+) {
+    if projects_directory_created {
+        let _ = std::fs::remove_dir(&directories.projects);
+    }
+    if app_root_created {
+        let _ = std::fs::remove_dir(&directories.root);
     }
 }
 
@@ -6066,9 +7653,6 @@ fn capture_state(summary: ProbeSummary) -> String {
             Some(StorageLimit::Allocation) => {
                 "CAPTURE INCOMPLETE: record allocation failed".to_owned()
             }
-            Some(StorageLimit::SessionOutput) => {
-                "CAPTURE INCOMPLETE: local session output failed".to_owned()
-            }
             Some(StorageLimit::ProjectWriter) => {
                 "CAPTURE INCOMPLETE: project writer backpressure".to_owned()
             }
@@ -6113,9 +7697,6 @@ fn capture_state(summary: ProbeSummary) -> String {
             "CAPTURE INCOMPLETE: per-history native cap exceeded".to_owned()
         }
         Some(StorageLimit::Allocation) => "CAPTURE INCOMPLETE: record allocation failed".to_owned(),
-        Some(StorageLimit::SessionOutput) => {
-            "CAPTURE INCOMPLETE: local session output failed".to_owned()
-        }
         Some(StorageLimit::ProjectWriter) => {
             "CAPTURE INCOMPLETE: project writer backpressure".to_owned()
         }
@@ -6338,42 +7919,77 @@ impl ApplicationHandler for ProbeApp {
             self.probe_state.borrow_mut().leave_winit_callback();
             return;
         }
+        let modal_focus_result = if let WindowEvent::Focused(focused) = &event {
+            self.modal_native_observer
+                .as_mut()
+                .map(|observer| observer.consume_focus_callback(*focused))
+        } else {
+            None
+        };
+        let modal_focus_callback = matches!(modal_focus_result, Some(Ok(true) | Err(())));
+        if matches!(modal_focus_result, Some(Err(()))) {
+            self.mark_project_incomplete(
+                "modal focus callback order could not be matched; canonical capture stopped"
+                    .to_owned(),
+            );
+        }
+        if !modal_window_event_is_observable(self.owned_dialog_open, &event) {
+            self.probe_state.borrow_mut().leave_winit_callback();
+            return;
+        }
 
-        self.drain_wintab_control_notifications();
-        self.process_pending_project_capture();
+        let allow_during_close_save = matches!(
+            &event,
+            WindowEvent::CloseRequested
+                | WindowEvent::RedrawRequested
+                | WindowEvent::Resized(_)
+                | WindowEvent::ScaleFactorChanged { .. }
+        );
+        if self.close_state == CloseState::Draining
+            || self.close_state == CloseState::FinishingProject
+            || self.close_state == CloseState::Complete
+            || (self.close_state == CloseState::AwaitingCorrectionSave && !allow_during_close_save)
+        {
+            self.probe_state.borrow_mut().leave_winit_callback();
+            return;
+        }
 
-        self.record_public_window_event(&event);
+        if !self.owned_dialog_open {
+            self.drain_wintab_control_notifications();
+            self.process_pending_project_capture();
+        }
+
+        if !modal_focus_callback {
+            self.record_public_window_event(&event);
+        }
 
         match event {
             WindowEvent::CloseRequested => {
-                self.cancel_export();
-                if let Some(window) = self.window.as_ref() {
-                    window.set_ime_allowed(false);
-                }
-                self.record_application_lifecycle(
-                    LifecycleEventKind::WindowCloseRequested,
-                    None,
-                    None,
-                    None,
-                    None,
-                );
-                println!(
-                    "M3 canvas closed; the local project journal will be flushed on shutdown."
-                );
-                event_loop.exit();
+                self.request_close();
             }
             WindowEvent::Focused(focused) => {
-                self.focused = Some(focused);
-                if !focused {
+                if modal_focus_callback {
+                    // The native observer matched this delayed Winit callback
+                    // to a focus transition emitted by the nested modal pump.
+                    // Keep logical focus, IME composition, drafts, and canvas
+                    // gesture state untouched.
+                    self.focused = Some(focused);
+                } else if self.owned_dialog_open {
+                    // Observe the physical focus callback for diagnostics while
+                    // preserving logical text focus, IME composition, drafts,
+                    // and canvas gestures during the owned modal lifetime.
+                    self.focused = Some(focused);
+                } else if !focused {
+                    self.focused = Some(focused);
                     self.correction_mouse_selecting = false;
                     self.alt_graph_active = false;
                     if let Some(session) = self.correction_session.as_mut() {
-                        session.cancel_ime_preedit();
                         session.on_focus_lost();
                     }
-                    self.provider_config_path_editor.cancel_preedit();
-                    self.provider_id_editor.cancel_preedit();
-                    self.export_path_editor.cancel_preedit();
+                    if self.has_active_ime_preedit() {
+                        self.correction_panel_status =
+                            "IME composition remains unsaved after focus loss; refocus to finish it or press Escape to explicitly cancel it.".to_owned();
+                    }
                     if let Some(window) = self.window.as_ref() {
                         window.set_ime_allowed(false);
                     }
@@ -6390,23 +8006,28 @@ impl ApplicationHandler for ProbeApp {
                             "Mouse canvas drag canceled on focus loss; no edit was written"
                                 .to_owned();
                     }
-                } else if self.correction_focus.is_text_field()
-                    && let Some(window) = self.window.as_ref()
-                {
-                    window.set_ime_allowed(true);
-                    self.update_ime_cursor_area();
+                } else {
+                    self.focused = Some(focused);
+                    if self.correction_focus.is_text_field()
+                        && let Some(window) = self.window.as_ref()
+                    {
+                        window.set_ime_allowed(true);
+                        self.update_ime_cursor_area();
+                    }
                 }
-                self.record_application_lifecycle(
-                    if focused {
-                        LifecycleEventKind::WindowFocusGained
-                    } else {
-                        LifecycleEventKind::WindowFocusLost
-                    },
-                    None,
-                    None,
-                    None,
-                    None,
-                );
+                if !modal_focus_callback {
+                    self.record_application_lifecycle(
+                        if focused {
+                            LifecycleEventKind::WindowFocusGained
+                        } else {
+                            LifecycleEventKind::WindowFocusLost
+                        },
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                }
                 self.refresh_title();
                 if let Some(window) = self.window.as_ref() {
                     window.request_redraw();
@@ -6574,12 +8195,19 @@ impl ApplicationHandler for ProbeApp {
                     self.probe_state
                         .borrow()
                         .public_mouse_input_origin(window_hwnd, state, button);
+                let modal_pointer =
+                    modal_mouse_input_is_owned(&self.direct_ui_pointer_owners, origin);
                 let (has_active_canvas_pointer, has_pending_direct_action, targets_pane_action) =
                     if self.capture_mode == CaptureMode::DirectWmPointer
-                        && matches!(origin, MouseMessageOrigin::PenPromoted { .. })
+                        && matches!(
+                            origin,
+                            MouseMessageOrigin::PenPromoted { .. }
+                                | MouseMessageOrigin::TouchPromoted { .. }
+                        )
                     {
                         let active_canvas_pointer =
-                            self.direct_ui_pointer_owners.has_active_canvas_pointer();
+                            self.direct_ui_pointer_owners.has_active_canvas_pointer()
+                                || modal_pointer;
                         let pending_direct_action =
                             self.direct_ui_pointer_owners.has_pending_direct_action();
                         let targets_pane_action =
@@ -6592,13 +8220,28 @@ impl ApplicationHandler for ProbeApp {
                     } else {
                         (false, false, false)
                     };
-                if should_process_winit_mouse_input(
+                let should_process = should_process_winit_mouse_input(
                     self.capture_mode,
                     origin,
                     has_active_canvas_pointer,
                     has_pending_direct_action,
                     targets_pane_action,
-                ) && !self.handle_correction_mouse_button(button, state)
+                );
+                match origin {
+                    MouseMessageOrigin::PenPromoted { cursor_id }
+                    | MouseMessageOrigin::TouchPromoted { cursor_id }
+                        if state == ElementState::Released =>
+                    {
+                        self.direct_ui_pointer_owners
+                            .consume_modal_mouse_suppression(cursor_id);
+                    }
+                    MouseMessageOrigin::PenPromoted { .. }
+                    | MouseMessageOrigin::TouchPromoted { .. }
+                    | MouseMessageOrigin::Unknown => {}
+                }
+                if !modal_pointer
+                    && should_process
+                    && !self.handle_correction_mouse_button(button, state)
                 {
                     self.handle_canvas_mouse_button(button, state);
                 }
@@ -6638,6 +8281,10 @@ impl ApplicationHandler for ProbeApp {
         event: DeviceEvent,
     ) {
         self.probe_state.borrow_mut().enter_winit_callback();
+        if self.close_state != CloseState::Open || self.owned_dialog_open {
+            self.probe_state.borrow_mut().leave_winit_callback();
+            return;
+        }
         match event {
             DeviceEvent::Added => self.record_application_lifecycle(
                 LifecycleEventKind::InputDeviceAdded,
@@ -6659,9 +8306,28 @@ impl ApplicationHandler for ProbeApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        self.process_pending_project_capture();
+        if !modal_canonical_capture_permitted(self.owned_dialog_open) {
+            return;
+        }
+        if self.close_state == CloseState::Open && !self.owned_dialog_open {
+            self.process_pending_project_capture();
+        } else {
+            self.drain_project_writer_acks();
+            self.retry_pending_correction();
+            self.try_send_deferred_capture_batch();
+        }
         self.poll_convert();
         self.poll_export_worker();
+        if self.close_state == CloseState::Draining
+            || self.close_state == CloseState::FinishingProject
+        {
+            self.advance_async_close(event_loop);
+        }
+        if self.close_state != CloseState::Open && self.close_state != CloseState::Complete {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(10),
+            ));
+        }
         {
             let mut state = self.probe_state.borrow_mut();
             state.expire_public_dispatch_candidate();
@@ -6681,7 +8347,9 @@ impl ApplicationHandler for ProbeApp {
         }
         self.drain_wintab_control_notifications();
         self.refresh_title();
-        if let Some(last_update) = self.last_title_update {
+        if self.close_state == CloseState::Open
+            && let Some(last_update) = self.last_title_update
+        {
             event_loop
                 .set_control_flow(ControlFlow::WaitUntil(last_update + TITLE_REFRESH_INTERVAL));
         }
@@ -6689,6 +8357,9 @@ impl ApplicationHandler for ProbeApp {
             self.stop_wintab_after_output_failure();
             event_loop.exit();
         }
+        self.advance_modal_observer();
+        self.advance_poisoned_close_recovery();
+        self.retry_deferred_owned_modal_request();
         self.probe_state.borrow_mut().leave_winit_callback();
     }
 }
@@ -6936,8 +8607,31 @@ fn run_window(options: RunOptions) -> Result<(), Box<dyn Error>> {
     };
     let incomplete_stroke_count = project.replay_state().incomplete_stroke_count();
     let historical_interrupted_strokes_at_start = project.replay_state().stroke_interruptions.len();
-    let session_writer = SessionWriter::create(options.session_path.clone(), &metadata)?;
-    let session_path = session_writer.path().to_path_buf();
+    let session_path = options.session_path.clone();
+    let (session_writer, session_writer_failed, diagnostics_status, diagnostics_stage) =
+        match session_path.as_ref() {
+            Some(path) => match SessionWriter::create(path.clone(), &metadata) {
+                Ok(writer) => (Some(writer), false, None, None),
+                Err(error) => (
+                    None,
+                    true,
+                    Some(format!(
+                        "diagnostic TSV creation failed at {:?}; canonical project capture continues",
+                        error.stage
+                    )),
+                    Some(error.stage),
+                ),
+            },
+            None => (
+                None,
+                true,
+                Some(
+                    "Windows LocalAppData was unavailable for diagnostic TSV; canonical project capture continues"
+                        .to_owned(),
+                ),
+                Some(SessionOutputStage::CreateDirectory),
+            ),
+        };
     let project_journal_id = project.header().journal_id.clone();
     let canvas_scene = CanvasScene::from_journal(
         project.replay_state(),
@@ -6947,6 +8641,17 @@ fn run_window(options: RunOptions) -> Result<(), Box<dyn Error>> {
     let project_writer = ProjectWriterHandle::spawn(project)?;
     let probe_state = Rc::new(RefCell::new(ProbeState::default()));
     probe_state.borrow_mut().set_capture_mode(capture_mode);
+    if let Some(stage) = diagnostics_stage {
+        probe_state
+            .borrow_mut()
+            .record_session_output_failure(stage);
+        eprintln!(
+            "DIAGNOSTICS INCOMPLETE: {}",
+            diagnostics_status
+                .as_deref()
+                .unwrap_or("diagnostic TSV unavailable")
+        );
+    }
     let wintab_capture = {
         let mut state = probe_state.borrow_mut();
         WintabCapture::new(capture_mode, app_clock_origin, &mut state)
@@ -6976,9 +8681,10 @@ fn run_window(options: RunOptions) -> Result<(), Box<dyn Error>> {
         wintab: Rc::clone(&wintab),
         wintab_control_observer: None,
         wintab_control_pending,
-        session_writer: Some(session_writer),
-        session_path: session_path.clone(),
-        session_writer_failed: false,
+        session_writer,
+        session_path,
+        session_writer_failed,
+        diagnostics_status,
         project_writer: Some(project_writer),
         project_path: project_path.clone(),
         project_journal_id,
@@ -6987,6 +8693,10 @@ fn run_window(options: RunOptions) -> Result<(), Box<dyn Error>> {
         pending_convert: None,
         #[cfg(test)]
         last_provider_error_code: None,
+        #[cfg(test)]
+        injected_modal_observer_poison: false,
+        #[cfg(test)]
+        poisoned_close_choice_override: None,
         correction_session: initial_correction_session,
         pending_correction: None,
         pending_export: None,
@@ -7034,6 +8744,16 @@ fn run_window(options: RunOptions) -> Result<(), Box<dyn Error>> {
             project_recovery_note.as_deref(),
             incomplete_stroke_count,
         ),
+        close_state: CloseState::Open,
+        close_after_correction_ack: false,
+        project_finish_result: None,
+        owned_dialog_open: false,
+        modal_native_observer: None,
+        pending_close_choice_resolution: None,
+        poisoned_close_prompt_pending: false,
+        poisoned_close_recovery_active: false,
+        project_writer_stopped_with_deferred_batch: false,
+        deferred_owned_modal_request: None,
     };
     let run_result = event_loop.run_app(&mut app);
     if let Err(error) = &run_result {
@@ -7082,29 +8802,31 @@ fn run_window(options: RunOptions) -> Result<(), Box<dyn Error>> {
             println!("Project recovery note: {note}");
         }
     }
-    let mut output_ok = !app.session_writer_failed && app.flush_pending_records();
-    if output_ok {
-        output_ok = app.write_runtime_metadata() && app.flush_pending_records();
-    }
-
     let mut finalized_path = None;
-    if output_ok
-        && probe_state.borrow().summary().storage_limit != Some(StorageLimit::SessionOutput)
-        && let Some(writer) = app.session_writer.take()
-    {
-        let process_cpu_end = process_cpu_snapshot(app.app_clock_origin);
-        let process_cpu_measurement = measure_process_cpu(process_cpu_start, process_cpu_end);
-        match writer.finish(
-            probe_state.borrow().summary(),
-            app.app_clock_origin.elapsed().as_nanos(),
-            process_cpu_measurement,
-        ) {
-            Ok(path) => finalized_path = Some(path),
-            Err(error) => {
-                probe_state
-                    .borrow_mut()
-                    .mark_session_output_failed(error.stage);
-                app.startup_error = Some(format!("could not finalize local session: {error}"));
+    if !app.session_writer_failed && app.session_writer.is_some() {
+        let mut output_ok = app.flush_pending_records() && !app.session_writer_failed;
+        if output_ok {
+            output_ok = app.write_runtime_metadata() && !app.session_writer_failed;
+        }
+        if output_ok {
+            output_ok = app.flush_pending_records() && !app.session_writer_failed;
+        }
+        if output_ok && let Some(writer) = app.session_writer.take() {
+            let process_cpu_end = process_cpu_snapshot(app.app_clock_origin);
+            let process_cpu_measurement = measure_process_cpu(process_cpu_start, process_cpu_end);
+            match writer.finish(
+                probe_state.borrow().summary(),
+                app.app_clock_origin.elapsed().as_nanos(),
+                process_cpu_measurement,
+            ) {
+                Ok(path) => finalized_path = Some(path),
+                Err(error) => {
+                    let message = format!(
+                        "diagnostic TSV finalization failed at {:?}; canonical project was saved",
+                        error.stage
+                    );
+                    app.note_diagnostics_failure(error.stage, &message);
+                }
             }
         }
     }
@@ -7114,17 +8836,21 @@ fn run_window(options: RunOptions) -> Result<(), Box<dyn Error>> {
         match read_report(&path) {
             Ok(mut report) => print!("{}", report.format_text()),
             Err(error) => {
-                let message =
-                    format!("session was saved but its report could not be parsed: {error}");
-                eprintln!("{message}");
-                app.startup_error.get_or_insert(message);
+                if app.diagnostics_status.is_none() {
+                    let message = format!(
+                        "diagnostic TSV report could not be parsed: {error}; canonical project was saved"
+                    );
+                    app.diagnostics_status = Some(message.clone());
+                    eprintln!("DIAGNOSTICS INCOMPLETE: {message}");
+                }
             }
         }
-    } else {
-        eprintln!(
-            "Session output remains partial at {}",
-            app.session_path.display()
-        );
+    } else if let Some(path) = app.session_path.as_deref()
+        && app.diagnostics_status.is_none()
+    {
+        let message = format!("diagnostic TSV remains partial at {}", path.display());
+        app.diagnostics_status = Some(message.clone());
+        eprintln!("DIAGNOSTICS INCOMPLETE: {message}");
     }
 
     run_result?;
@@ -7167,7 +8893,12 @@ fn run() -> Result<(), Box<dyn Error>> {
         );
         println!("  Wintab is an explicit diagnostic mode, not a fallback for Direct capture");
         println!("  --session-dir PATH | --session-path PATH");
+        println!("  --session-dir sets both default project and diagnostic directories");
         println!("  --project-path PATH | --open-project PATH");
+        println!("Default projects: %LOCALAPPDATA%\\LassoInk\\Projects (Windows Known Folder)");
+        println!(
+            "Default diagnostics: %LOCALAPPDATA%\\LassoInk\\Diagnostics (Windows Known Folder)"
+        );
         println!("  --provider-config PATH [--provider-id ID] (explicit local Convert provider)");
         println!("  --trial-id ID --windows-ink on|off|unknown");
         println!("  --tablet-profile default|osu|unknown");
@@ -7201,7 +8932,21 @@ fn run() -> Result<(), Box<dyn Error>> {
         println!("{STATUS}");
         println!("{CONVERT_POLICY}");
         println!("{STORAGE_POLICY}");
-        println!("Default session directory: local_capture (ignored local data)");
+        match user_data::app_directories() {
+            Ok(directories) => {
+                println!(
+                    "Default project directory: {}",
+                    directories.projects.display()
+                );
+                println!(
+                    "Default diagnostics directory: {}",
+                    directories.diagnostics.display()
+                );
+            }
+            Err(_) => println!(
+                "Default project/diagnostics directories: Windows LocalAppData unavailable"
+            ),
+        }
         println!(
             "Gate 0 hardware status: PROVISIONAL PASS for the owner-tested Direct WM_POINTER + Windows Ink ON setup; criterion-8 CPU/physical latency debt is partial and nonblocking."
         );
@@ -7218,7 +8963,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 
 fn parse_run_options(arguments: &[String]) -> Result<RunOptions, io::Error> {
     let mut capture_mode = CaptureMode::DirectWmPointer;
-    let mut session_directory = PathBuf::from("local_capture");
+    let mut session_directory = None;
     let mut explicit_session_path = None;
     let mut explicit_project_path = None;
     let mut open_project = false;
@@ -7253,7 +8998,7 @@ fn parse_run_options(arguments: &[String]) -> Result<RunOptions, io::Error> {
                     }
                 };
             }
-            "--session-dir" => session_directory = PathBuf::from(value(&mut index)?),
+            "--session-dir" => session_directory = Some(PathBuf::from(value(&mut index)?)),
             "--session-path" => explicit_session_path = Some(PathBuf::from(value(&mut index)?)),
             "--project-path" => {
                 explicit_project_path = Some(PathBuf::from(value(&mut index)?));
@@ -7342,10 +9087,36 @@ fn parse_run_options(arguments: &[String]) -> Result<RunOptions, io::Error> {
         ));
     }
 
-    let session_path =
-        explicit_session_path.unwrap_or_else(|| default_session_path(&session_directory));
-    let project_path =
-        explicit_project_path.unwrap_or_else(|| default_project_path(&session_directory));
+    let needs_local_app_data = (explicit_project_path.is_none() && session_directory.is_none())
+        || (explicit_session_path.is_none() && session_directory.is_none());
+    let app_directories = needs_local_app_data.then(user_data::app_directories);
+    let project_path = if let Some(path) = explicit_project_path {
+        path
+    } else if let Some(directory) = session_directory.as_deref() {
+        default_project_path(directory)
+    } else {
+        match app_directories.as_ref() {
+            Some(Ok(directories)) => default_project_path(&directories.projects),
+            Some(Err(error)) => return Err(io::Error::new(error.kind(), error.to_string())),
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "Windows LocalAppData could not be resolved for the default project directory",
+                ));
+            }
+        }
+    };
+    let session_path = explicit_session_path.or_else(|| {
+        session_directory
+            .as_deref()
+            .map(default_session_path)
+            .or_else(|| {
+                app_directories
+                    .as_ref()
+                    .and_then(|directories| directories.as_ref().ok())
+                    .map(|directories| default_session_path(&directories.diagnostics))
+            })
+    });
     Ok(RunOptions {
         capture_mode,
         session_path,
@@ -7376,6 +9147,196 @@ fn schema_four_project_path(source: &Path) -> PathBuf {
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .join(format!("{stem}.schema4.inkj"))
+}
+
+#[cfg(test)]
+mod project_path_option_tests {
+    use super::{parse_run_options, user_data};
+    use std::path::Path;
+
+    #[test]
+    fn default_project_and_diagnostics_roots_use_separate_local_appdata_directories() {
+        let directories = user_data::app_directories().unwrap();
+        let options = parse_run_options(&[]).unwrap();
+
+        assert_eq!(
+            options.project_path.parent(),
+            Some(directories.projects.as_path())
+        );
+        assert_eq!(
+            options.session_path.as_deref().and_then(Path::parent),
+            Some(directories.diagnostics.as_path())
+        );
+        assert_ne!(
+            options.project_path.parent(),
+            options.session_path.as_deref().and_then(Path::parent)
+        );
+    }
+
+    #[test]
+    fn explicit_session_directory_keeps_legacy_shared_default_paths() {
+        let directory = std::env::temp_dir().join("lassoink-explicit-session-dir");
+        let options = parse_run_options(&[
+            "--session-dir".to_owned(),
+            directory.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+
+        assert_eq!(options.project_path.parent(), Some(directory.as_path()));
+        assert_eq!(
+            options.session_path.as_deref().and_then(Path::parent),
+            Some(directory.as_path())
+        );
+    }
+
+    #[test]
+    fn explicit_project_and_diagnostic_paths_keep_their_cli_meaning() {
+        let project = std::env::temp_dir().join("selected-project.inkj");
+        let diagnostics = std::env::temp_dir().join("selected-session.tsv");
+        let options = parse_run_options(&[
+            "--open-project".to_owned(),
+            project.to_string_lossy().into_owned(),
+            "--session-path".to_owned(),
+            diagnostics.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+
+        assert!(options.open_project);
+        assert_eq!(options.project_path, project);
+        assert_eq!(options.session_path, Some(diagnostics));
+    }
+
+    #[test]
+    fn explicit_single_output_paths_do_not_redirect_the_other_default() {
+        let directories = user_data::app_directories().unwrap();
+        let project = std::env::temp_dir().join("explicit-project-only.inkj");
+        let project_options = parse_run_options(&[
+            "--project-path".to_owned(),
+            project.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        assert_eq!(project_options.project_path, project);
+        assert_eq!(
+            project_options
+                .session_path
+                .as_deref()
+                .and_then(Path::parent),
+            Some(directories.diagnostics.as_path())
+        );
+
+        let diagnostics = std::env::temp_dir().join("explicit-diagnostics-only.tsv");
+        let diagnostics_options = parse_run_options(&[
+            "--session-path".to_owned(),
+            diagnostics.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        assert_eq!(diagnostics_options.session_path, Some(diagnostics));
+        assert_eq!(
+            diagnostics_options.project_path.parent(),
+            Some(directories.projects.as_path())
+        );
+    }
+}
+
+#[cfg(test)]
+mod close_workflow_tests {
+    use super::{
+        CloseChoiceResolution, ClosePromptMode, CloseRequestPlan, close_prompt_mode,
+        close_request_plan, poisoned_close_prompt_ready, resolve_close_choice,
+        resolve_poisoned_close_choice,
+    };
+    use crate::project_dialog::CloseChoice;
+
+    #[test]
+    fn close_waits_for_canonical_batches_and_correction_ack_before_prompting() {
+        assert_eq!(
+            close_request_plan(true, true, true, true),
+            CloseRequestPlan::WaitForCapturedBatch
+        );
+        assert_eq!(
+            close_request_plan(false, true, true, false),
+            CloseRequestPlan::WaitForCorrectionWrite
+        );
+        assert_eq!(
+            close_request_plan(false, false, true, false),
+            CloseRequestPlan::AskForChoice
+        );
+        assert_eq!(
+            close_request_plan(false, false, false, false),
+            CloseRequestPlan::BeginShutdown
+        );
+    }
+
+    #[test]
+    fn close_save_never_commits_ime_implicitly_and_discard_is_explicit() {
+        assert_eq!(
+            resolve_close_choice(CloseChoice::Save, true, true),
+            CloseChoiceResolution::RequireImeResolution
+        );
+        assert_eq!(
+            resolve_close_choice(CloseChoice::Save, true, false),
+            CloseChoiceResolution::Save
+        );
+        assert_eq!(
+            resolve_close_choice(CloseChoice::Discard, true, true),
+            CloseChoiceResolution::Discard
+        );
+        assert_eq!(
+            resolve_close_choice(CloseChoice::Cancel, true, true),
+            CloseChoiceResolution::Cancel
+        );
+        assert_eq!(
+            resolve_close_choice(CloseChoice::Save, false, false),
+            CloseChoiceResolution::BeginShutdown
+        );
+    }
+
+    #[test]
+    fn injected_poison_reaches_recovery_and_keeps_choice_semantics() {
+        let observer_poisoned = true;
+        assert_eq!(
+            close_prompt_mode(observer_poisoned),
+            ClosePromptMode::PoisonedCloseRecovery
+        );
+        assert_eq!(close_prompt_mode(false), ClosePromptMode::GuardedOwnedModal);
+
+        let mut queued_raw_batch = Some(vec!["fixed synthetic raw event"]);
+        let raw_before = queued_raw_batch.clone();
+        assert!(!poisoned_close_prompt_ready(
+            observer_poisoned,
+            false,
+            queued_raw_batch.is_some(),
+            false,
+        ));
+        assert!(!poisoned_close_prompt_ready(
+            observer_poisoned,
+            false,
+            false,
+            true
+        ));
+        assert_eq!(queued_raw_batch, raw_before);
+        queued_raw_batch = None;
+        assert!(poisoned_close_prompt_ready(
+            observer_poisoned,
+            false,
+            queued_raw_batch.is_some(),
+            false,
+        ));
+
+        assert_eq!(
+            resolve_poisoned_close_choice(CloseChoice::Save, true, false),
+            CloseChoiceResolution::Save
+        );
+        assert_eq!(
+            resolve_poisoned_close_choice(CloseChoice::Discard, true, false),
+            CloseChoiceResolution::Discard
+        );
+        assert_eq!(
+            resolve_poisoned_close_choice(CloseChoice::Cancel, true, false),
+            CloseChoiceResolution::Cancel
+        );
+        assert_eq!(queued_raw_batch, None);
+    }
 }
 
 fn legacy_migration_recovery_note(
@@ -7448,7 +9409,9 @@ fn debug_opt_text<T: std::fmt::Debug>(value: Option<T>) -> String {
 
 fn main() {
     if let Err(error) = run() {
-        eprintln!("lassoink-capture-probe: {error}");
+        let message = format!("lassoink-capture-probe: {error}");
+        eprintln!("{message}");
+        project_dialog::show_startup_error(&message);
         process::exit(1);
     }
 }
@@ -7620,7 +9583,35 @@ mod controlled_stall_tests {
 
 #[cfg(test)]
 mod pending_record_cursor_tests {
-    use super::PendingRecordCursor;
+    use super::{
+        CaptureSource, DirectUiPointerOwnerTracker, DirectUiPointerRoute, LifecycleEventKind,
+        LifecycleEventRecord, PendingRecordCursor, PointerMessageKind, ProbeRecord, ProbeState,
+        close_resolution_transition_ready, modal_canonical_capture_permitted,
+        modal_capture_fence_ready, modal_probe_fence_is_owned, modal_window_event_is_observable,
+        with_owned_modal_flag,
+    };
+    use crate::win32_pointer::MAX_RETAINED_RECORDS;
+    use winit::event::WindowEvent;
+
+    fn pending_pre_scope_row(sequence: u128) -> ProbeRecord {
+        ProbeRecord::Lifecycle(LifecycleEventRecord {
+            source: CaptureSource::ApplicationLifecycle,
+            kind: LifecycleEventKind::WindowFocusGained,
+            app_observed_elapsed_ns: sequence,
+            message_id_raw: None,
+            message_hwnd_raw_session_scoped: None,
+            wparam_raw: None,
+            lparam_raw: None,
+            native_message_time_ms_raw: None,
+            pointer_id_raw: None,
+            winit_device_id_debug: None,
+            event_loop_wait_start_elapsed_ns: None,
+            event_loop_requested_resume_elapsed_ns: None,
+            event_loop_wake_lateness_ns: None,
+            controlled_stall_duration_ns: None,
+            issue_debug: None,
+        })
+    }
 
     #[test]
     fn repeated_pending_buffer_scan_does_not_replay_lifecycle_after_new_start() {
@@ -7640,6 +9631,230 @@ mod pending_record_cursor_tests {
         cursor.reset_after_buffer_clear();
         assert_eq!(cursor.take_new_range(1), 0..1);
     }
+
+    #[test]
+    fn modal_scope_tags_only_its_rows_and_preserves_the_pre_scope_tail() {
+        let mut state = ProbeState::default();
+        state.record(ProbeRecord::Lifecycle(LifecycleEventRecord {
+            source: CaptureSource::ApplicationLifecycle,
+            kind: LifecycleEventKind::WindowFocusGained,
+            app_observed_elapsed_ns: 1,
+            message_id_raw: None,
+            message_hwnd_raw_session_scoped: None,
+            wparam_raw: None,
+            lparam_raw: None,
+            native_message_time_ms_raw: None,
+            pointer_id_raw: None,
+            winit_device_id_debug: None,
+            event_loop_wait_start_elapsed_ns: None,
+            event_loop_requested_resume_elapsed_ns: None,
+            event_loop_wake_lateness_ns: None,
+            controlled_stall_duration_ns: None,
+            issue_debug: None,
+        }));
+        let mut cursor = PendingRecordCursor::default();
+        assert_eq!(cursor.take_new_range(1), 0..1);
+        state.begin_modal_observation().unwrap();
+        state.record(ProbeRecord::Lifecycle(LifecycleEventRecord {
+            source: CaptureSource::ApplicationLifecycle,
+            kind: LifecycleEventKind::WindowFocusLost,
+            app_observed_elapsed_ns: 2,
+            message_id_raw: None,
+            message_hwnd_raw_session_scoped: None,
+            wparam_raw: None,
+            lparam_raw: None,
+            native_message_time_ms_raw: None,
+            pointer_id_raw: None,
+            winit_device_id_debug: None,
+            event_loop_wait_start_elapsed_ns: None,
+            event_loop_requested_resume_elapsed_ns: None,
+            event_loop_wake_lateness_ns: None,
+            controlled_stall_duration_ns: None,
+            issue_debug: None,
+        }));
+        let fence = state.end_modal_observation().unwrap();
+
+        assert!(modal_probe_fence_is_owned(&state, &fence));
+        assert!(!state.pending_record_is_modal_owned(0));
+        assert!(state.pending_record_is_modal_owned(1));
+        assert_eq!(state.pending_records().len(), 2);
+        assert_eq!(cursor.take_new_range(2), 1..2);
+    }
+
+    #[test]
+    fn modal_open_refuses_full_and_deferred_pre_scope_rows_without_losing_them() {
+        let mut state = ProbeState::default();
+        for sequence in 0..MAX_RETAINED_RECORDS as u128 {
+            state.record(pending_pre_scope_row(sequence));
+        }
+        // Keep the bounded pending-record store saturated with legitimate
+        // pre-scope rows while the cursor and writer drain are still pending.
+        assert_eq!(state.pending_records().len(), MAX_RETAINED_RECORDS);
+        assert!(state.can_capture());
+
+        let retained_rows = state.pending_records().to_vec();
+        let retained_sequences = state.pending_record_observation_sequences().to_vec();
+        let retained_count = state.pending_records().len();
+        let mut cursor = PendingRecordCursor::default();
+        let pending_len = state.pending_records().len();
+        let ownership_len = state.pending_record_modal_ownership().len();
+        assert!(!modal_capture_fence_ready(
+            &cursor,
+            pending_len,
+            pending_len,
+            ownership_len,
+            false,
+        ));
+        assert_eq!(state.pending_records().len(), retained_count);
+        assert_eq!(state.pending_records(), retained_rows.as_slice());
+        assert_eq!(
+            state.pending_record_observation_sequences(),
+            retained_sequences.as_slice()
+        );
+
+        // A retained deferred batch continues to block opening after the
+        // pending cursor has visited all rows, without clearing or replacing
+        // those rows.
+        assert!(!modal_capture_fence_ready(
+            &cursor,
+            pending_len,
+            pending_len,
+            ownership_len,
+            true,
+        ));
+        let pending_range = cursor.take_new_range(pending_len);
+        assert_eq!(pending_range, 0..pending_len);
+        assert!(!modal_capture_fence_ready(
+            &cursor,
+            pending_len,
+            pending_len,
+            ownership_len,
+            true,
+        ));
+        assert_eq!(state.pending_records().len(), retained_count);
+        assert_eq!(state.pending_records(), retained_rows.as_slice());
+        assert_eq!(
+            state.pending_record_observation_sequences(),
+            retained_sequences.as_slice()
+        );
+        assert!(modal_capture_fence_ready(
+            &cursor,
+            pending_len,
+            pending_len,
+            ownership_len,
+            false,
+        ));
+    }
+
+    #[test]
+    fn confirmed_close_waits_for_owner_stroke_up_and_queued_tail() {
+        let mut state = ProbeState::default();
+        let mut cursor = PendingRecordCursor::default();
+        let mut owners = DirectUiPointerOwnerTracker::default();
+        let owner_key = (0xCAFE, 71);
+
+        for (sequence, kind) in [
+            (40, PointerMessageKind::Down),
+            (41, PointerMessageKind::Update),
+            (42, PointerMessageKind::Up),
+        ] {
+            state.record(pending_pre_scope_row(sequence));
+            let pending_len = state.pending_records().len();
+            if kind == PointerMessageKind::Down {
+                assert!(!close_resolution_transition_ready(
+                    &cursor,
+                    pending_len,
+                    state.pending_record_observation_sequences().len(),
+                    state.pending_record_modal_ownership().len(),
+                    false,
+                    owners.has_active_contact(),
+                ));
+            }
+
+            let new_rows = cursor.take_new_range(pending_len);
+            assert_eq!(new_rows.len(), 1);
+            let route = match kind {
+                PointerMessageKind::Down => owners.route_down(owner_key, false, None),
+                PointerMessageKind::Update | PointerMessageKind::Up => {
+                    owners.route_continuation(owner_key, kind, None).0
+                }
+            };
+            assert_eq!(route, DirectUiPointerRoute::Canvas);
+            if kind == PointerMessageKind::Down {
+                assert!(!close_resolution_transition_ready(
+                    &cursor,
+                    pending_len,
+                    state.pending_record_observation_sequences().len(),
+                    state.pending_record_modal_ownership().len(),
+                    false,
+                    owners.has_active_contact(),
+                ));
+            }
+            let close_ready = close_resolution_transition_ready(
+                &cursor,
+                pending_len,
+                state.pending_record_observation_sequences().len(),
+                state.pending_record_modal_ownership().len(),
+                false,
+                owners.has_active_contact(),
+            );
+            assert_eq!(
+                close_ready,
+                kind == PointerMessageKind::Up,
+                "a confirmed close must wait for the real Up in source order"
+            );
+        }
+
+        let pending_len = state.pending_records().len();
+        assert!(!close_resolution_transition_ready(
+            &cursor,
+            pending_len,
+            state.pending_record_observation_sequences().len(),
+            state.pending_record_modal_ownership().len(),
+            true,
+            false,
+        ));
+        assert!(close_resolution_transition_ready(
+            &cursor,
+            pending_len,
+            state.pending_record_observation_sequences().len(),
+            state.pending_record_modal_ownership().len(),
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn picker_error_and_close_modal_returns_restore_the_interaction_guard() {
+        let mut dialog_open = false;
+        let picker_cancel: Option<&str> = with_owned_modal_flag(&mut dialog_open, || None).unwrap();
+        assert_eq!(picker_cancel, None);
+        assert!(!dialog_open);
+
+        let error_result: Result<(), &'static str> =
+            with_owned_modal_flag(&mut dialog_open, || Err("synthetic error")).unwrap();
+        assert_eq!(error_result, Err("synthetic error"));
+        assert!(!dialog_open);
+
+        let close_cancel: Option<bool> =
+            with_owned_modal_flag(&mut dialog_open, || Some(false)).unwrap();
+        assert_eq!(close_cancel, Some(false));
+        assert!(!dialog_open);
+    }
+
+    #[test]
+    fn focused_callback_is_diagnostic_only_while_the_owned_modal_is_open() {
+        assert!(modal_window_event_is_observable(
+            true,
+            &WindowEvent::Focused(false)
+        ));
+        assert!(!modal_canonical_capture_permitted(true));
+        assert!(!modal_window_event_is_observable(
+            true,
+            &WindowEvent::CloseRequested
+        ));
+        assert!(modal_canonical_capture_permitted(false));
+    }
 }
 
 #[cfg(test)]
@@ -7651,7 +9866,7 @@ mod correction_pane_pointer_owner_tests {
         correction_action_hit_targets, correction_format_hit_targets,
         correction_pane_action_at_client_layout, correction_pane_contains_client_point,
         correction_pane_left_edge, direct_screen_point_in_correction_pane,
-        should_process_winit_mouse_input,
+        modal_mouse_input_is_owned, project_action_hit_targets, should_process_winit_mouse_input,
     };
     use crate::export::{ExportFormat, ExportFormats};
     use crate::win32_pointer::{CaptureMode, MouseMessageOrigin, PointerMessageKind};
@@ -7723,6 +9938,87 @@ mod correction_pane_pointer_owner_tests {
             (DirectUiPointerRoute::Canvas, None)
         );
         assert!(!owners.has_pending_action(CorrectionPaneAction::Save));
+    }
+
+    #[test]
+    fn modal_pointer_stays_quarantined_through_up_until_a_fresh_down() {
+        let mut owners = DirectUiPointerOwnerTracker::default();
+        let key = (0xCAFE, 31);
+        assert!(owners.retain_modal_contacts(&[key], &[key], &[31]));
+        assert!(owners.has_active_contact());
+
+        assert_eq!(
+            owners.route_continuation(key, PointerMessageKind::Update, None),
+            (DirectUiPointerRoute::ModalOwned, None)
+        );
+        assert_eq!(
+            owners.route_continuation(key, PointerMessageKind::Up, None),
+            (DirectUiPointerRoute::ModalOwned, None)
+        );
+        assert!(!owners.has_active_contact());
+        // A late direct update is still part of the modal-owned contact.
+        assert_eq!(
+            owners.route_continuation(key, PointerMessageKind::Update, None),
+            (DirectUiPointerRoute::ModalOwned, None)
+        );
+
+        // Only a fresh native Down clears the contact quarantine. Promoted
+        // mouse events for the same native pointer remain suppressed through
+        // that stroke's Up and are released only by their own mouse Up.
+        assert_eq!(
+            owners.route_down(key, false, None),
+            DirectUiPointerRoute::Canvas
+        );
+        assert_eq!(
+            owners.route_continuation(key, PointerMessageKind::Update, None),
+            (DirectUiPointerRoute::Canvas, None)
+        );
+        assert_eq!(
+            owners.route_continuation(key, PointerMessageKind::Up, None),
+            (DirectUiPointerRoute::Canvas, None)
+        );
+        assert!(owners.has_modal_pointer_id(31));
+        assert!(!should_process_winit_mouse_input(
+            CaptureMode::DirectWmPointer,
+            MouseMessageOrigin::PenPromoted { cursor_id: 31 },
+            owners.has_active_canvas_pointer() || owners.has_modal_pointer_id(31),
+            false,
+            false,
+        ));
+        owners.consume_modal_mouse_suppression(31);
+        assert!(!owners.has_modal_pointer_id(31));
+    }
+
+    #[test]
+    fn modal_mouse_promotions_from_pen_and_touch_stay_owned_until_fresh_down() {
+        let mut owners = DirectUiPointerOwnerTracker::default();
+        assert!(owners.reconcile_modal_pointer_ids(&[], &[45]));
+        assert!(modal_mouse_input_is_owned(
+            &owners,
+            MouseMessageOrigin::PenPromoted { cursor_id: 45 }
+        ));
+        assert!(modal_mouse_input_is_owned(
+            &owners,
+            MouseMessageOrigin::TouchPromoted { cursor_id: 45 }
+        ));
+        assert!(!modal_mouse_input_is_owned(
+            &owners,
+            MouseMessageOrigin::Unknown
+        ));
+
+        assert_eq!(
+            owners.route_down((0x45, 45), false, None),
+            DirectUiPointerRoute::Canvas
+        );
+        assert!(modal_mouse_input_is_owned(
+            &owners,
+            MouseMessageOrigin::PenPromoted { cursor_id: 45 }
+        ));
+        owners.consume_modal_mouse_suppression(45);
+        assert!(!modal_mouse_input_is_owned(
+            &owners,
+            MouseMessageOrigin::PenPromoted { cursor_id: 45 }
+        ));
     }
 
     #[test]
@@ -7862,6 +10158,28 @@ mod correction_pane_pointer_owner_tests {
         assert_eq!(targets[5].1, CorrectionPaneAction::Export);
         assert_eq!(targets[0].0, 0..80);
         assert_eq!(targets[4].0, 272..328);
+    }
+
+    #[test]
+    fn project_actions_use_measured_native_pane_hit_targets() {
+        let label = "[New] [Open]";
+        let targets =
+            project_action_hit_targets(label, &mut GdiTextAdvanceCache::default()).unwrap();
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].1, CorrectionPaneAction::NewProject);
+        assert_eq!(targets[1].1, CorrectionPaneAction::OpenProject);
+
+        let layout = CorrectionPaneLayout {
+            project_action_row: Some(2),
+            project_action_hit_targets: targets.clone(),
+            ..CorrectionPaneLayout::default()
+        };
+        let open_x = 600 + CORRECTION_PANE_PADDING_PX + targets[1].0.start + 1;
+        let open_y = CORRECTION_PANE_PADDING_PX + CORRECTION_PANE_ROW_HEIGHT_PX * 2 + 1;
+        assert_eq!(
+            correction_pane_action_at_client_layout(open_x, open_y, (960, 720), &layout),
+            Some(CorrectionPaneAction::OpenProject)
+        );
     }
 
     #[test]
@@ -8409,12 +10727,12 @@ mod canvas_focus_cancel_tests {
 #[cfg(test)]
 mod convert_controller_tests {
     use super::{
-        CaptureMode, ControlledStallTrigger, CorrectionPaneFocus, CorrectionPaneScrollOffsets,
-        CorrectionTextEditor, DirectUiPointerOwnerTracker, GdiTextAdvanceCache, ModifiersState,
-        PendingConvert, PendingConvertPhase, PendingExport, PendingExportProjectionContext,
-        PendingExportSource, PendingRecordCursor, ProbeApp, ProbeState, WintabCapture,
-        convert_context_matches, convert_phase_is_persisting, convert_provider_failure_message,
-        export_context_matches,
+        CaptureMode, CloseState, ControlledStallTrigger, CorrectionPaneFocus,
+        CorrectionPaneScrollOffsets, CorrectionTextEditor, DirectUiPointerOwnerTracker,
+        GdiTextAdvanceCache, ModifiersState, PendingConvert, PendingConvertPhase, PendingExport,
+        PendingExportProjectionContext, PendingExportSource, PendingRecordCursor, ProbeApp,
+        ProbeState, WintabCapture, convert_context_matches, convert_phase_is_persisting,
+        convert_provider_failure_message, export_context_matches,
     };
     use crate::{
         canvas::{
@@ -8542,6 +10860,7 @@ mod convert_controller_tests {
             cancelled: Arc::new(AtomicBool::new(false)),
             result_receiver: None,
             worker: None,
+            completed_result: None,
         };
 
         assert!(export_context_matches(
@@ -8609,6 +10928,7 @@ mod convert_controller_tests {
             cancelled: Arc::new(AtomicBool::new(false)),
             result_receiver: None,
             worker: None,
+            completed_result: None,
         };
         assert!(export_context_matches(
             &ink_only_pending,
@@ -8643,6 +10963,7 @@ mod convert_controller_tests {
             cancelled: Arc::new(AtomicBool::new(false)),
             result_receiver: None,
             worker: None,
+            completed_result: None,
         };
         assert!(export_context_matches(
             &ink_only_with_prior_session,
@@ -8771,8 +11092,9 @@ mod convert_controller_tests {
             wintab_control_observer: None,
             wintab_control_pending: Arc::new(AtomicBool::new(false)),
             session_writer: None,
-            session_path: path.with_extension("session.tsv"),
+            session_path: Some(path.with_extension("session.tsv")),
             session_writer_failed: false,
+            diagnostics_status: None,
             project_writer: Some(project_writer),
             project_path: path.clone(),
             project_journal_id: journal_id.to_owned(),
@@ -8781,6 +11103,10 @@ mod convert_controller_tests {
             pending_convert: None,
             #[cfg(test)]
             last_provider_error_code: None,
+            #[cfg(test)]
+            injected_modal_observer_poison: false,
+            #[cfg(test)]
+            poisoned_close_choice_override: None,
             correction_session: None,
             pending_correction: None,
             pending_export: None,
@@ -8825,6 +11151,16 @@ mod convert_controller_tests {
             canvas_move_drag_start: None,
             canvas_pan_drag_last: None,
             canvas_status: "queue retry fixture".to_owned(),
+            close_state: CloseState::Open,
+            close_after_correction_ack: false,
+            project_finish_result: None,
+            owned_dialog_open: false,
+            modal_native_observer: None,
+            pending_close_choice_resolution: None,
+            poisoned_close_prompt_pending: false,
+            poisoned_close_recovery_active: false,
+            project_writer_stopped_with_deferred_batch: false,
+            deferred_owned_modal_request: None,
         };
         let binding = ProjectionInkBindingV1 {
             journal_id: state.journal_id.clone(),
@@ -9000,8 +11336,9 @@ mod f4_convert_mock_pipeline_tests {
         },
         journal::{
             PhysicalSample, ProjectionInkBindingV1, ProjectionInputModalityV1,
-            ProjectionProviderProvenanceV1, RawPosition, RecognitionCandidateV1,
-            RecognitionProjectionV1, RegionCorrectionV1, StoredRegionCorrection, StrokeRef,
+            ProjectionProviderProvenanceV1, ProjectionStrokeViewV1, RawPosition,
+            RecognitionCandidateV1, RecognitionProjectionV1, RegionCorrectionV1,
+            StoredRegionCorrection, StrokeRef,
         },
         project_runtime::ProjectWriterAck,
         provider_protocol::{
@@ -9233,6 +11570,145 @@ mod f4_convert_mock_pipeline_tests {
         }
     }
 
+    fn focused_modal_callback_record() -> ProbeRecord {
+        ProbeRecord::Lifecycle(LifecycleEventRecord {
+            source: CaptureSource::PublicWinitWindowEvent,
+            kind: LifecycleEventKind::WindowFocusLost,
+            app_observed_elapsed_ns: 22,
+            message_id_raw: None,
+            message_hwnd_raw_session_scoped: None,
+            wparam_raw: None,
+            lparam_raw: None,
+            native_message_time_ms_raw: None,
+            pointer_id_raw: None,
+            winit_device_id_debug: None,
+            event_loop_wait_start_elapsed_ns: None,
+            event_loop_requested_resume_elapsed_ns: None,
+            event_loop_wake_lateness_ns: None,
+            controlled_stall_duration_ns: None,
+            issue_debug: None,
+        })
+    }
+
+    #[test]
+    fn modal_cancel_quarantines_pointer_and_focus_rows_but_keeps_pre_and_next_stroke_ordered() {
+        let mut state = ProbeState::default();
+        let pre_modal = direct_ui_batch(1, PointerMessageKind::Update, 10, 20);
+        state.record(ProbeRecord::DirectPenHistory(pre_modal.clone()));
+        let mut cursor = PendingRecordCursor::default();
+        assert_eq!(cursor.take_new_range(1), 0..1);
+
+        let mut dialog_open = false;
+        let (cancelled, fence) = with_owned_modal_flag(&mut dialog_open, || {
+            state.begin_modal_observation().unwrap();
+            for (sequence, kind) in [
+                (10, PointerMessageKind::Down),
+                (11, PointerMessageKind::Update),
+                (12, PointerMessageKind::Up),
+            ] {
+                state.record(ProbeRecord::DirectPenHistory(direct_ui_batch(
+                    sequence, kind, 30, 40,
+                )));
+            }
+            state.record(focused_modal_callback_record());
+            (None::<()>, state.end_modal_observation().unwrap())
+        })
+        .unwrap();
+        assert_eq!(cancelled, None);
+        assert!(!dialog_open);
+        assert!(modal_probe_fence_is_owned(&state, &fence));
+        let mut owners = DirectUiPointerOwnerTracker::default();
+        assert!(owners.reconcile_modal_pointer_ids(&[], &[29]));
+
+        assert_eq!(state.pending_records().len(), 5);
+        let ProbeRecord::DirectPenHistory(retained_pre_modal) = &state.pending_records()[0] else {
+            panic!("the pre-modal tail must remain retained");
+        };
+        assert_eq!(retained_pre_modal, &pre_modal);
+        let modal_range = cursor.take_new_range(state.pending_records().len());
+        for index in modal_range {
+            assert!(state.pending_record_is_modal_owned(index));
+        }
+
+        let fresh = [
+            direct_ui_batch(30, PointerMessageKind::Down, 50, 60),
+            direct_ui_batch(31, PointerMessageKind::Update, 51, 61),
+            direct_ui_batch(32, PointerMessageKind::Up, 52, 62),
+        ];
+        for batch in fresh {
+            state.record(ProbeRecord::DirectPenHistory(batch));
+        }
+        let new_range = cursor.take_new_range(state.pending_records().len());
+        let mut captured_sequences = Vec::new();
+        for record in &state.pending_records()[new_range] {
+            let ProbeRecord::DirectPenHistory(batch) = record else {
+                panic!("only the fresh direct stroke is in the capture range");
+            };
+            let route = route_direct_batch_to_correction_ui(&mut owners, batch, None, None, None);
+            assert_eq!(route.0, DirectUiPointerRoute::Canvas);
+            captured_sequences.push(batch.message_sequence);
+        }
+        assert_eq!(captured_sequences, vec![30_u64, 31, 32]);
+        assert!(
+            cursor
+                .take_new_range(state.pending_records().len())
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn modal_down_contact_keeps_its_post_return_up_out_of_capture() {
+        let mut state = ProbeState::default();
+        state.begin_modal_observation().unwrap();
+        state.record(ProbeRecord::DirectPenHistory(direct_ui_batch(
+            10,
+            PointerMessageKind::Down,
+            30,
+            40,
+        )));
+        let fence = state.end_modal_observation().unwrap();
+        assert!(modal_probe_fence_is_owned(&state, &fence));
+
+        let mut cursor = PendingRecordCursor::default();
+        let mut owners = DirectUiPointerOwnerTracker::default();
+        assert!(owners.reconcile_modal_pointer_ids(&[29], &[29]));
+        let modal_range = cursor.take_new_range(state.pending_records().len());
+        assert!(state.pending_record_is_modal_owned(modal_range.start));
+        state.record(ProbeRecord::DirectPenHistory(direct_ui_batch(
+            11,
+            PointerMessageKind::Up,
+            30,
+            40,
+        )));
+        let up_range = cursor.take_new_range(state.pending_records().len());
+        let ProbeRecord::DirectPenHistory(up) = &state.pending_records()[up_range.start] else {
+            panic!("the first post-modal record is the native Up");
+        };
+        assert!(owners.reconcile_modal_pointer_ids(&[], &[29]));
+        assert_eq!(
+            route_direct_batch_to_correction_ui(&mut owners, up, None, None, None).0,
+            DirectUiPointerRoute::ModalOwned
+        );
+
+        state.record(ProbeRecord::DirectPenHistory(direct_ui_batch(
+            12,
+            PointerMessageKind::Down,
+            31,
+            41,
+        )));
+        let fresh_down_range = cursor.take_new_range(state.pending_records().len());
+        let ProbeRecord::DirectPenHistory(fresh_down) =
+            &state.pending_records()[fresh_down_range.start]
+        else {
+            panic!("the next native Down is a fresh contact");
+        };
+        assert!(owners.reconcile_modal_pointer_ids(&[], &[]));
+        assert_eq!(
+            route_direct_batch_to_correction_ui(&mut owners, fresh_down, None, None, None,).0,
+            DirectUiPointerRoute::Canvas
+        );
+    }
+
     fn provider_for_expected_request(
         directory: &std::path::Path,
         executable: &std::path::Path,
@@ -9291,8 +11767,9 @@ mod f4_convert_mock_pipeline_tests {
             wintab_control_observer: None,
             wintab_control_pending: Arc::new(AtomicBool::new(false)),
             session_writer: None,
-            session_path: project_path.with_extension("session.tsv"),
+            session_path: Some(project_path.with_extension("session.tsv")),
             session_writer_failed: false,
+            diagnostics_status: None,
             project_writer: Some(writer),
             project_path,
             project_journal_id,
@@ -9301,6 +11778,10 @@ mod f4_convert_mock_pipeline_tests {
             pending_convert: None,
             #[cfg(test)]
             last_provider_error_code: None,
+            #[cfg(test)]
+            injected_modal_observer_poison: false,
+            #[cfg(test)]
+            poisoned_close_choice_override: None,
             correction_session: None,
             pending_correction: None,
             pending_export: None,
@@ -9345,8 +11826,144 @@ mod f4_convert_mock_pipeline_tests {
             canvas_move_drag_start: None,
             canvas_pan_drag_last: None,
             canvas_status: "synthetic F4 controller test".to_owned(),
+            close_state: CloseState::Open,
+            close_after_correction_ack: false,
+            project_finish_result: None,
+            owned_dialog_open: false,
+            modal_native_observer: None,
+            pending_close_choice_resolution: None,
+            poisoned_close_prompt_pending: false,
+            poisoned_close_recovery_active: false,
+            project_writer_stopped_with_deferred_batch: false,
+            deferred_owned_modal_request: None,
         }
     }
+
+    fn wait_for_poisoned_close_raw_capture(app: &mut ProbeApp) -> Vec<JournalRecord> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let acknowledgements = app
+                .project_writer
+                .as_mut()
+                .expect("the recovery fixture retains its project writer")
+                .drain_acks();
+            for acknowledgement in acknowledgements {
+                match acknowledgement {
+                    ProjectWriterAck::CaptureCommitted {
+                        batch_id: 1,
+                        records,
+                    } => {
+                        return records;
+                    }
+                    ProjectWriterAck::CaptureFailed {
+                        batch_id: 1, error, ..
+                    } => {
+                        panic!("fixed raw recovery event failed to persist: {error}");
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the fixed raw recovery event was not acknowledged"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn poisoned_close_recovery_app(
+        choice: project_dialog::CloseChoice,
+    ) -> (ProbeApp, SenocrExportTempDirectory) {
+        let directory = std::env::temp_dir().join(format!(
+            "lassoink-poisoned-close-recovery-{}-{}",
+            process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let cleanup = SenocrExportTempDirectory(directory.clone());
+        let project_path = directory.join("poisoned-close-recovery.inkj");
+        let journal_id = "poisoned-close-recovery-project";
+        let session_id = PANE_SCROLL_SESSION_ID;
+        let (session, _, saved_text, _) = scroll_state_correction_session(journal_id);
+        let mut journal_writer = JournalWriter::create(
+            project_path.clone(),
+            JournalHeader {
+                journal_id: journal_id.to_owned(),
+                session_id: session_id.to_owned(),
+                config_id: Some("f4-synthetic-config".to_owned()),
+                device_model_declared: None,
+                tilt_supported_declared: Some(false),
+            },
+        )
+        .unwrap();
+        let correction_target = direct_target(
+            journal_id,
+            PANE_SCROLL_SESSION_ID,
+            "pane-scroll-correction-source",
+        );
+        journal_writer
+            .start_stroke(correction_target.clone(), StrokeViewFrame::default(), 1)
+            .unwrap();
+        journal_writer
+            .append_sample(direct_sample(&correction_target, 1, 123))
+            .unwrap();
+        journal_writer.commit_stroke(correction_target, 2).unwrap();
+        journal_writer
+            .append_recognition_projection_record(session.projection().clone(), 3)
+            .unwrap();
+        journal_writer
+            .append_region_correction_record(
+                RegionCorrectionV1 {
+                    correction_id: "pane-scroll-saved-correction".to_owned(),
+                    projection_id: session.projection().projection_id.clone(),
+                    ink: session.projection().ink.clone(),
+                    action: RegionCorrectionActionV1::SetText(saved_text),
+                },
+                4,
+            )
+            .unwrap();
+        let writer = ProjectWriterHandle::spawn(journal_writer).unwrap();
+        let mut app = make_test_app(
+            project_path,
+            journal_id.to_owned(),
+            session_id.to_owned(),
+            writer,
+            None,
+            CanvasScene::default(),
+            Instant::now(),
+        );
+        app.correction_session = Some(session);
+        app.injected_modal_observer_poison = true;
+        app.poisoned_close_choice_override = Some(choice);
+        let raw_target = direct_target(journal_id, &app.active_session_id, "poisoned-close-raw");
+        app.deferred_capture_batch = Some((
+            1,
+            39,
+            vec![
+                DirectCaptureEvent::StrokeStarted {
+                    target: raw_target.clone(),
+                    view_frame: StrokeViewFrame {
+                        screen_origin_x_px: 0,
+                        screen_origin_y_px: 0,
+                        dpi_scale_factor_bits: 1.0_f64.to_bits(),
+                        canvas_zoom_bits: 1.0_f64.to_bits(),
+                        canvas_pan_x_bits: 0.0_f64.to_bits(),
+                        canvas_pan_y_bits: 0.0_f64.to_bits(),
+                        toolbar_height_px: 0,
+                    },
+                    app_arrival_elapsed_ns: 1,
+                },
+                DirectCaptureEvent::PhysicalSample(Box::new(direct_sample(&raw_target, 1, 123))),
+            ],
+        ));
+        app.next_project_batch_id = 2;
+        (app, cleanup)
+    }
+
+    const PANE_SCROLL_SESSION_ID: &str = "pane-scroll-session";
 
     fn scroll_state_correction_session(
         journal_id: &str,
@@ -9355,17 +11972,25 @@ mod f4_convert_mock_pipeline_tests {
         let provider_text = format!("PROVIDER-HEAD-{}-PROVIDER-TAIL", "p".repeat(220));
         let saved_text = format!("SAVED-ORIGINAL-HEAD-{}-SAVED-TAIL", "s".repeat(64));
         let draft_text = format!("DIRTY-DRAFT-HEAD-{}-DIRTY-DRAFT-TAIL", "d".repeat(260));
+        let target = direct_target(
+            journal_id,
+            PANE_SCROLL_SESSION_ID,
+            "pane-scroll-correction-source",
+        );
         let ink = ProjectionInkBindingV1 {
             journal_id: journal_id.to_owned(),
             logical_revision: 1,
-            last_sequence: 1,
+            last_sequence: 3,
             region_id: "pane-scroll-region".to_owned(),
             line_id: Some("pane-scroll-line".to_owned()),
             input_view_id: "input-view-v1-0000000000000001".to_owned(),
             ink_binding_sha256: "a".repeat(64),
-            selected_strokes: Vec::new(),
-            source_sample_sequences: Vec::new(),
-            stroke_views: Vec::new(),
+            selected_strokes: vec![target.clone()],
+            source_sample_sequences: vec![2],
+            stroke_views: vec![ProjectionStrokeViewV1 {
+                stroke: target,
+                frame: StrokeViewFrame::default(),
+            }],
         };
         let projection = RecognitionProjectionV1 {
             projection_id: projection_id.to_owned(),
@@ -9395,24 +12020,121 @@ mod f4_convert_mock_pipeline_tests {
         };
         let mut state = JournalReplayState::default();
         state.journal_id = journal_id.to_owned();
+        state.current_session_id = PANE_SCROLL_SESSION_ID.to_owned();
+        state.last_sequence = 5;
+        state.logical_revision = 1;
         state
             .recognition_projections
             .push(StoredRecognitionProjection {
-                sequence: 1,
-                app_epoch_id: "pane-scroll-session".to_owned(),
-                app_arrival_elapsed_ns: 1,
+                sequence: 4,
+                app_epoch_id: PANE_SCROLL_SESSION_ID.to_owned(),
+                app_arrival_elapsed_ns: 3,
                 projection,
             });
         state.region_corrections.push(StoredRegionCorrection {
-            sequence: 2,
-            app_epoch_id: "pane-scroll-session".to_owned(),
-            app_arrival_elapsed_ns: 2,
+            sequence: 5,
+            app_epoch_id: PANE_SCROLL_SESSION_ID.to_owned(),
+            app_arrival_elapsed_ns: 4,
             correction: saved_correction,
         });
         let mut session = CorrectionSession::open(&state, projection_id).unwrap();
         session.set_text(&draft_text).unwrap();
         session.select_graphemes(5, 21);
         (session, provider_text, saved_text, draft_text)
+    }
+
+    #[test]
+    fn injected_poison_close_recovery_keeps_raw_rows_and_choice_semantics() {
+        for choice in [
+            project_dialog::CloseChoice::Cancel,
+            project_dialog::CloseChoice::Save,
+            project_dialog::CloseChoice::Discard,
+        ] {
+            let (mut app, cleanup) = poisoned_close_recovery_app(choice);
+            let project_path = app.project_path.clone();
+            let raw_target = direct_target(
+                &app.project_journal_id,
+                &app.active_session_id,
+                "poisoned-close-raw",
+            );
+            let draft_before = app
+                .correction_session
+                .as_ref()
+                .expect("fixed correction fixture is present")
+                .text()
+                .to_owned();
+            assert!(app.correction_session.as_ref().unwrap().is_dirty());
+
+            app.request_close();
+
+            assert!(app.project_incomplete_reason.is_some());
+            if choice == project_dialog::CloseChoice::Discard {
+                assert_eq!(
+                    app.canvas_status,
+                    "Closing after confirmed save/discard; durable project writes are draining."
+                );
+            } else {
+                assert!(app.canvas_status.starts_with("CAPTURE INCOMPLETE:"));
+            }
+            assert!(app.modal_native_observer.is_none());
+            assert!(!app.owned_dialog_open);
+            assert!(app.deferred_capture_batch.is_none());
+            match choice {
+                project_dialog::CloseChoice::Cancel => {
+                    assert_eq!(app.close_state, CloseState::Open);
+                    assert!(!app.poisoned_close_recovery_active);
+                    assert!(app.pending_correction.is_none());
+                    let session = app.correction_session.as_ref().unwrap();
+                    assert!(session.is_dirty());
+                    assert_eq!(session.text(), draft_before);
+                }
+                project_dialog::CloseChoice::Save => {
+                    assert_eq!(app.close_state, CloseState::AwaitingCorrectionSave);
+                    assert!(app.poisoned_close_recovery_active);
+                    assert!(app.close_after_correction_ack);
+                    assert!(app.pending_correction.is_some());
+                    let session = app.correction_session.as_ref().unwrap();
+                    assert!(session.is_dirty());
+                    assert_eq!(session.text(), draft_before);
+                }
+                project_dialog::CloseChoice::Discard => {
+                    assert_eq!(app.close_state, CloseState::Draining);
+                    assert!(app.poisoned_close_recovery_active);
+                    assert!(app.pending_correction.is_none());
+                    let session = app.correction_session.as_ref().unwrap();
+                    assert!(!session.is_dirty());
+                    assert!(session.is_cancelled());
+                }
+            }
+
+            let capture_records = wait_for_poisoned_close_raw_capture(&mut app);
+            assert_eq!(capture_records.len(), 2);
+            let incomplete_reason = app.project_incomplete_reason.clone();
+            let writer = app.project_writer.take().unwrap();
+            writer.finish(100, incomplete_reason).unwrap();
+            let persisted = read_journal(&project_path).unwrap();
+            assert_eq!(persisted.state.stroke_starts.len(), 2);
+            assert_eq!(persisted.state.physical_samples.len(), 2);
+            assert!(persisted.state.active_strokes.is_empty());
+            assert!(
+                persisted
+                    .state
+                    .stroke_interruptions
+                    .iter()
+                    .any(|interruption| {
+                        interruption.target == raw_target
+                            && interruption.reason
+                                == crate::journal::StrokeInterruptionReason::ProcessEndedWithoutPenUp
+                    })
+            );
+            if choice == project_dialog::CloseChoice::Save {
+                assert_eq!(persisted.state.region_corrections.len(), 2);
+            } else {
+                assert_eq!(persisted.state.region_corrections.len(), 1);
+            }
+            drop(app);
+            drop(cleanup);
+        }
     }
 
     #[test]

@@ -147,6 +147,7 @@ pub(crate) struct ProjectWriterHandle {
     pending_commands: usize,
     pending_samples: u64,
     worker_stopped: bool,
+    finish_enqueued: bool,
 }
 
 impl ProjectWriterHandle {
@@ -452,6 +453,7 @@ impl ProjectWriterHandle {
             pending_commands: 0,
             pending_samples: 0,
             worker_stopped: false,
+            finish_enqueued: false,
         })
     }
 
@@ -460,7 +462,7 @@ impl ProjectWriterHandle {
         batch_id: u64,
         events: Vec<DirectCaptureEvent>,
     ) -> Result<(), ProjectQueueError> {
-        if self.worker_stopped {
+        if self.worker_stopped || self.finish_enqueued {
             return Err(ProjectQueueError::Stopped { batch_id, events });
         }
         let sample_count = events
@@ -632,7 +634,7 @@ impl ProjectWriterHandle {
     }
 
     fn try_send(&mut self, command: Command) -> Result<(), ProjectQueueError> {
-        if self.worker_stopped {
+        if self.worker_stopped || self.finish_enqueued {
             return Err(ProjectQueueError::WorkerStopped);
         }
         if self.pending_commands >= COMMAND_CAPACITY {
@@ -670,6 +672,54 @@ impl ProjectWriterHandle {
             output.push(acknowledgement);
         }
         output
+    }
+
+    /// Enqueues finalization without waiting for queue capacity. The UI polls
+    /// the normal ACK channel and joins only after the worker reports finished.
+    pub(crate) fn try_start_finish(
+        &mut self,
+        app_arrival_elapsed_ns: u128,
+        incomplete_reason: Option<String>,
+    ) -> Result<(), ProjectQueueError> {
+        if self.worker_stopped {
+            return Err(ProjectQueueError::WorkerStopped);
+        }
+        if self.finish_enqueued {
+            return Ok(());
+        }
+        if self.pending_commands >= COMMAND_CAPACITY {
+            return Err(ProjectQueueError::QueueFull);
+        }
+        match self.sender.try_send(Command::Finish {
+            app_arrival_elapsed_ns,
+            incomplete_reason,
+        }) {
+            Ok(()) => {
+                self.pending_commands += 1;
+                self.finish_enqueued = true;
+                Ok(())
+            }
+            Err(TrySendError::Full(_)) => Err(ProjectQueueError::QueueFull),
+            Err(TrySendError::Disconnected(_)) => {
+                self.worker_stopped = true;
+                Err(ProjectQueueError::WorkerStopped)
+            }
+        }
+    }
+
+    /// Returns only after the worker thread has already exited, so this join
+    /// cannot block the Winit event loop.
+    pub(crate) fn join_if_finished(&mut self) -> Option<Result<(), String>> {
+        let worker = self.worker.as_ref()?;
+        if !worker.is_finished() {
+            return None;
+        }
+        let worker = self.worker.take().expect("finished worker handle exists");
+        Some(
+            worker
+                .join()
+                .map_err(|_| "project writer thread panicked".to_owned()),
+        )
     }
 
     pub(crate) fn finish(
@@ -800,6 +850,55 @@ mod tests {
             )
             .unwrap();
         writer
+    }
+
+    #[test]
+    fn project_writer_finish_can_be_polled_and_joined_only_after_exit() {
+        let path = temp_project("async-project-finish");
+        let writer = new_writer(&path);
+        let mut project_writer = ProjectWriterHandle::spawn(writer).unwrap();
+        let started = std::time::Instant::now();
+        project_writer.try_start_finish(10, None).unwrap();
+
+        let finish_result = loop {
+            let result = project_writer
+                .drain_acks()
+                .into_iter()
+                .find_map(|ack| match ack {
+                    ProjectWriterAck::Finished(result) => Some(result),
+                    _ => None,
+                });
+            if let Some(result) = result {
+                break result;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(30),
+                "asynchronous project writer did not acknowledge finish"
+            );
+            std::thread::yield_now();
+        };
+        let joined = loop {
+            if let Some(result) = project_writer.join_if_finished() {
+                break result;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(30),
+                "project writer ACK arrived before its thread exited"
+            );
+            std::thread::yield_now();
+        };
+
+        assert_eq!(finish_result, Ok(()));
+        assert_eq!(joined, Ok(()));
+        assert!(
+            read_journal(&path)
+                .unwrap()
+                .state
+                .metadata_history
+                .iter()
+                .any(|entry| entry.metadata.key == "project-finalization")
+        );
+        let _ = fs::remove_file(path);
     }
 
     fn started_sample(target: &StrokeRef) -> PhysicalSample {

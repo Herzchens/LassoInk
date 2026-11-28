@@ -24,6 +24,7 @@ REPOSITORY = "Herzchens/LassoInk"
 ALLOWED_BRANCHES = frozenset(
     {
         "feat/document-exports",
+        "feat/project-workflow",
         "feat/benchmark-fidelity",
         "feat/benchmark-observability",
         "feat/benchmark-resources",

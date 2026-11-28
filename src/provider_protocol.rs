@@ -131,6 +131,15 @@ fn reap_provider_worker_threads() {
     reap_provider_worker_threads_locked(&mut registry);
 }
 
+pub(crate) fn provider_worker_threads_active() -> bool {
+    let registry = provider_worker_thread_registry();
+    let mut registry = registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    reap_provider_worker_threads_locked(&mut registry);
+    registry.reserved > 0 || !registry.handles.is_empty()
+}
+
 fn reap_provider_worker_threads_locked(registry: &mut ProviderWorkerThreadRegistry) {
     let mut index = 0;
     while index < registry.handles.len() {
@@ -4380,6 +4389,7 @@ pub(crate) mod tests {
             matches!(
                 expected_head_ref.as_str(),
                 "feat/document-exports"
+                    | "feat/project-workflow"
                     | "feat/benchmark-fidelity"
                     | "feat/benchmark-observability"
                     | "feat/benchmark-resources"

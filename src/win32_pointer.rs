@@ -5,11 +5,15 @@
 //! owned records while that message/history is still valid. It keeps no native
 //! pointers; device/window handles survive only as opaque session-scoped integer
 //! values and are never dereferenced, owned, or closed.
+//! The nested-modal observer below records only message ownership and order;
+//! the existing Winit hook remains the sole GetPointerPenInfoHistory reader.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
+    collections::VecDeque,
     ffi::c_void,
     mem::{self, MaybeUninit},
+    panic::{AssertUnwindSafe, catch_unwind},
     rc::Rc,
     sync::{
         Arc,
@@ -19,18 +23,27 @@ use std::{
 };
 
 use windows_sys::Win32::{
-    Foundation::{BOOL, GetLastError, HMODULE},
+    Foundation::{BOOL, GetLastError, HMODULE, HWND, LPARAM, LRESULT, WPARAM},
     System::{
         LibraryLoader::{GetModuleHandleW, GetProcAddress},
         Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
+        Threading::GetCurrentThreadId,
     },
     UI::{
-        Input::Pointer::POINTER_PEN_INFO,
+        Input::{
+            KeyboardAndMouse::{GetActiveWindow, GetFocus},
+            Pointer::POINTER_PEN_INFO,
+        },
         WindowsAndMessaging::{
-            GetMessageExtraInfo, MSG, PEN_MASK_PRESSURE, PEN_MASK_TILT_X, PEN_MASK_TILT_Y,
-            POINTER_INPUT_TYPE, PT_PEN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_POINTERCAPTURECHANGED,
-            WM_POINTERDEVICECHANGE, WM_POINTERDEVICEINRANGE, WM_POINTERDEVICEOUTOFRANGE,
-            WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE,
+            CWPSTRUCT, CallNextHookEx, GetMessageExtraInfo, GetQueueStatus,
+            GetWindowThreadProcessId, HHOOK, MSG, PEN_MASK_PRESSURE, PEN_MASK_TILT_X,
+            PEN_MASK_TILT_Y, PM_NOREMOVE, PM_REMOVE, POINTER_INPUT_TYPE, PT_PEN, PeekMessageW,
+            PostMessageW, QS_INPUT, QS_POSTMESSAGE, SetWindowsHookExW, UnhookWindowsHookEx,
+            WH_CALLWNDPROC, WH_GETMESSAGE, WM_APP, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYFIRST,
+            WM_KEYLAST, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEFIRST, WM_MOUSELAST,
+            WM_NCACTIVATE, WM_POINTERCAPTURECHANGED, WM_POINTERDEVICECHANGE,
+            WM_POINTERDEVICEINRANGE, WM_POINTERDEVICEOUTOFRANGE, WM_POINTERDOWN, WM_POINTERENTER,
+            WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE, WM_SETFOCUS, WM_TOUCH,
         },
     },
 };
@@ -64,7 +77,7 @@ const MAX_HISTORY_FETCH_ATTEMPTS: u8 = 4;
 const MAX_NATIVE_PRESSURE: u32 = 1024;
 // Interim in-memory retention is capped at 4,096 records and 131,072 samples.
 // A single native history is separately capped at MAX_HISTORY_ENTRIES rows.
-const MAX_RETAINED_RECORDS: usize = 4_096;
+pub(crate) const MAX_RETAINED_RECORDS: usize = 4_096;
 const MAX_RETAINED_SAMPLES: u64 = 131_072;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -789,6 +802,1262 @@ pub(crate) enum ProbeRecord {
     },
 }
 
+#[derive(Debug)]
+pub(crate) struct ModalObservationFence {
+    pub(crate) start_sequence: u64,
+    pub(crate) end_sequence_exclusive: u64,
+    pub(crate) start_record_index: usize,
+    pub(crate) overflowed: bool,
+}
+
+#[derive(Debug)]
+struct ModalObservationScope {
+    start_sequence: u64,
+    start_record_index: usize,
+    overflowed: bool,
+}
+
+pub(crate) const MAX_MODAL_POINTER_IDS: usize = 256;
+const MAX_MODAL_NATIVE_OBSERVATIONS: usize = MAX_RETAINED_RECORDS;
+const MODAL_QUEUE_BARRIER_MESSAGE: u32 = WM_APP + 0x5A1;
+#[cfg(test)]
+const TEST_MODAL_POINTER_DOWN: u32 = WM_APP + 0x5B0;
+#[cfg(test)]
+const TEST_MODAL_POINTER_UPDATE: u32 = WM_APP + 0x5B1;
+#[cfg(test)]
+const TEST_MODAL_POINTER_UP: u32 = WM_APP + 0x5B2;
+#[cfg(test)]
+const TEST_MODAL_FOCUS_LOST: u32 = WM_APP + 0x5B3;
+#[cfg(test)]
+const TEST_MODAL_FOCUS_GAINED: u32 = WM_APP + 0x5B4;
+#[cfg(test)]
+const TEST_MODAL_POINTER_CAPTURE_CHANGED: u32 = WM_APP + 0x5B5;
+#[cfg(test)]
+const TEST_MODAL_DRAIN_DONE: u32 = WM_APP + 0x5B6;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ModalNativeObserverError {
+    AlreadyActive,
+    InvalidOwner,
+    WrongThread,
+    OwnerNotFocused,
+    HookUnavailable,
+    PendingInput,
+    ObserverOverflow,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ModalNativeObserverPhase {
+    Preflight,
+    Dialog,
+    Draining,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ModalNativeObservation {
+    pub(crate) sequence: u64,
+    pub(crate) thread_id: u32,
+    pub(crate) hwnd_raw_session_scoped: isize,
+    pub(crate) message_id_raw: u32,
+    pub(crate) pointer_id: Option<u32>,
+    pub(crate) pointer_kind: Option<PointerMessageKind>,
+    pub(crate) pointer_capture_changed: bool,
+    pub(crate) focused_state: Option<bool>,
+    pub(crate) modal_owned: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ModalPointerEvent {
+    Down,
+    Update,
+    Up,
+    /// WM_POINTERCAPTURECHANGED reports loss of ownership, not a physical Up.
+    CaptureChanged,
+}
+
+impl From<PointerMessageKind> for ModalPointerEvent {
+    fn from(kind: PointerMessageKind) -> Self {
+        match kind {
+            PointerMessageKind::Down => Self::Down,
+            PointerMessageKind::Update => Self::Update,
+            PointerMessageKind::Up => Self::Up,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ModalNativeObserverState {
+    owner_hwnd: HWND,
+    owner_thread_id: u32,
+    phase: ModalNativeObserverPhase,
+    observation_sequence: Rc<Cell<u64>>,
+    observations: Vec<ModalNativeObservation>,
+    observation_trace_truncated: bool,
+    observation_trace_dropped: u64,
+    quarantined_pointer_ids: Vec<u32>,
+    active_pointer_ids: Vec<u32>,
+    eligible_pointer_ids: Vec<u32>,
+    focus_callbacks: VecDeque<bool>,
+    focus_active: bool,
+    focus_within_window: bool,
+    preflight_native_activity: bool,
+    overflowed: bool,
+    last_removed_message: Option<(HWND, u32, WPARAM, LPARAM, bool)>,
+    barrier_token: usize,
+    barrier_posted: bool,
+    barrier_seen: bool,
+    barrier_candidate: bool,
+    barrier_ready: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct ModalNativeObserver {
+    state: Rc<RefCell<ModalNativeObserverState>>,
+    get_message_hook: HHOOK,
+    call_window_proc_hook: HHOOK,
+}
+
+thread_local! {
+    static ACTIVE_MODAL_NATIVE_OBSERVER: RefCell<Option<Rc<RefCell<ModalNativeObserverState>>>> =
+        const { RefCell::new(None) };
+    static MODAL_NATIVE_OBSERVER_POISONED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn poison_modal_native_observer() {
+    MODAL_NATIVE_OBSERVER_POISONED.with(|poisoned| poisoned.set(true));
+}
+
+fn poison_modal_native_observer_no_unwind() {
+    let _ = catch_unwind(AssertUnwindSafe(poison_modal_native_observer));
+}
+
+fn modal_native_observer_poisoned() -> bool {
+    MODAL_NATIVE_OBSERVER_POISONED.with(Cell::get)
+}
+
+pub(crate) fn modal_observer_is_poisoned() -> bool {
+    modal_native_observer_poisoned()
+}
+
+fn active_modal_native_observer_state() -> Result<Option<Rc<RefCell<ModalNativeObserverState>>>, ()>
+{
+    ACTIVE_MODAL_NATIVE_OBSERVER.with(|active| match active.try_borrow() {
+        Ok(active) => Ok(active.as_ref().cloned()),
+        Err(_) => {
+            poison_modal_native_observer();
+            Err(())
+        }
+    })
+}
+
+impl ModalNativeObserver {
+    pub(crate) fn start(
+        owner_hwnd: isize,
+        app_focused: Option<bool>,
+        existing_quarantined_pointer_ids: &[u32],
+        observation_sequence: Rc<Cell<u64>>,
+    ) -> Result<Self, ModalNativeObserverError> {
+        let owner_hwnd = owner_hwnd as HWND;
+        if owner_hwnd == 0 {
+            return Err(ModalNativeObserverError::InvalidOwner);
+        }
+        // SAFETY: The owner HWND is the live Winit window retained by ProbeApp;
+        // this method runs synchronously on the UI thread that created it.
+        let current_thread_id = unsafe { GetCurrentThreadId() };
+        let owner_thread_id = unsafe { GetWindowThreadProcessId(owner_hwnd, std::ptr::null_mut()) };
+        if owner_thread_id == 0 || owner_thread_id != current_thread_id {
+            return Err(ModalNativeObserverError::WrongThread);
+        }
+        // Winit has a single active-focus bit. Requiring its value and the
+        // native active/focus HWNDs to agree gives the transition shadow an
+        // exact starting state before the nested modal loop begins.
+        // SAFETY: These current-thread queries inspect the live owner HWND; the
+        // Winit Window remains owned until this observer is dropped.
+        if app_focused != Some(true)
+            || unsafe { GetActiveWindow() } != owner_hwnd
+            || unsafe { GetFocus() } != owner_hwnd
+        {
+            return Err(ModalNativeObserverError::OwnerNotFocused);
+        }
+        Self::install(
+            owner_hwnd,
+            owner_thread_id,
+            true,
+            true,
+            existing_quarantined_pointer_ids,
+            observation_sequence,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_for_test(
+        owner_hwnd: HWND,
+        existing_quarantined_pointer_ids: &[u32],
+        observation_sequence: Rc<Cell<u64>>,
+    ) -> Result<Self, ModalNativeObserverError> {
+        if owner_hwnd == 0 {
+            return Err(ModalNativeObserverError::InvalidOwner);
+        }
+        // SAFETY: The fixture owns this HWND on the current test thread.
+        let owner_thread_id = unsafe { GetCurrentThreadId() };
+        // SAFETY: The test window remains alive through observer Drop.
+        if unsafe { GetWindowThreadProcessId(owner_hwnd, std::ptr::null_mut()) } != owner_thread_id
+        {
+            return Err(ModalNativeObserverError::WrongThread);
+        }
+        Self::install(
+            owner_hwnd,
+            owner_thread_id,
+            true,
+            true,
+            existing_quarantined_pointer_ids,
+            observation_sequence,
+        )
+    }
+
+    fn install(
+        owner_hwnd: HWND,
+        owner_thread_id: u32,
+        focus_active: bool,
+        focus_within_window: bool,
+        existing_quarantined_pointer_ids: &[u32],
+        observation_sequence: Rc<Cell<u64>>,
+    ) -> Result<Self, ModalNativeObserverError> {
+        if modal_native_observer_poisoned() {
+            return Err(ModalNativeObserverError::HookUnavailable);
+        }
+        if existing_quarantined_pointer_ids.len() > MAX_MODAL_POINTER_IDS
+            || existing_quarantined_pointer_ids.contains(&0)
+        {
+            return Err(ModalNativeObserverError::ObserverOverflow);
+        }
+        let mut quarantined_pointer_ids = Vec::new();
+        quarantined_pointer_ids
+            .try_reserve_exact(existing_quarantined_pointer_ids.len())
+            .map_err(|_| ModalNativeObserverError::ObserverOverflow)?;
+        quarantined_pointer_ids.extend(existing_quarantined_pointer_ids.iter().copied());
+        let state = Rc::new(RefCell::new(ModalNativeObserverState {
+            owner_hwnd,
+            owner_thread_id,
+            phase: ModalNativeObserverPhase::Preflight,
+            observation_sequence,
+            observations: Vec::new(),
+            observation_trace_truncated: false,
+            observation_trace_dropped: 0,
+            quarantined_pointer_ids,
+            active_pointer_ids: Vec::new(),
+            eligible_pointer_ids: Vec::new(),
+            focus_callbacks: VecDeque::new(),
+            focus_active,
+            focus_within_window,
+            preflight_native_activity: false,
+            overflowed: false,
+            last_removed_message: None,
+            barrier_token: 0x4C49_4E4B,
+            barrier_posted: false,
+            barrier_seen: false,
+            barrier_candidate: false,
+            barrier_ready: false,
+        }));
+        let installed = ACTIVE_MODAL_NATIVE_OBSERVER.with(|active| {
+            active.try_borrow_mut().map(|mut active| {
+                if active.is_some() {
+                    false
+                } else {
+                    *active = Some(state.clone());
+                    true
+                }
+            })
+        });
+        match installed {
+            Ok(true) => {}
+            Ok(false) => return Err(ModalNativeObserverError::AlreadyActive),
+            Err(_) => {
+                poison_modal_native_observer();
+                return Err(ModalNativeObserverError::HookUnavailable);
+            }
+        }
+
+        // SAFETY: Both callbacks have the required system ABI and are scoped to
+        // the verified owner thread; a null module handle is valid for hooks
+        // installed into the calling process's own thread.
+        let get_message_hook = unsafe {
+            SetWindowsHookExW(
+                WH_GETMESSAGE,
+                Some(modal_get_message_hook),
+                0,
+                owner_thread_id,
+            )
+        };
+        if get_message_hook == 0 {
+            clear_active_modal_native_observer(&state);
+            return Err(ModalNativeObserverError::HookUnavailable);
+        }
+        // SAFETY: Same current-process/current-thread hook lifetime as above.
+        let call_window_proc_hook = unsafe {
+            SetWindowsHookExW(
+                WH_CALLWNDPROC,
+                Some(modal_call_window_proc_hook),
+                0,
+                owner_thread_id,
+            )
+        };
+        if call_window_proc_hook == 0 {
+            // SAFETY: This is the hook handle just installed on this thread.
+            if unsafe { UnhookWindowsHookEx(get_message_hook) } == 0 {
+                poison_modal_native_observer();
+            } else {
+                clear_active_modal_native_observer(&state);
+            }
+            return Err(ModalNativeObserverError::HookUnavailable);
+        }
+
+        Ok(Self {
+            state,
+            get_message_hook,
+            call_window_proc_hook,
+        })
+    }
+
+    pub(crate) fn preflight_queue_is_clear(&mut self) -> bool {
+        if modal_native_observer_poisoned() || native_input_queue_has_pending() {
+            return false;
+        }
+        let state = match self.state.try_borrow() {
+            Ok(state) => state,
+            Err(_) => {
+                poison_modal_native_observer();
+                return false;
+            }
+        };
+        state.phase == ModalNativeObserverPhase::Preflight
+            && !state.preflight_native_activity
+            && !state.overflowed
+    }
+
+    pub(crate) fn begin_dialog(&mut self) -> Result<(), ModalNativeObserverError> {
+        if modal_native_observer_poisoned() {
+            return Err(ModalNativeObserverError::HookUnavailable);
+        }
+        let mut state = self.state.try_borrow_mut().map_err(|_| {
+            poison_modal_native_observer();
+            ModalNativeObserverError::HookUnavailable
+        })?;
+        if state.preflight_native_activity || state.overflowed {
+            return Err(ModalNativeObserverError::PendingInput);
+        }
+        state.phase = ModalNativeObserverPhase::Dialog;
+        Ok(())
+    }
+
+    pub(crate) fn begin_draining(&mut self) -> Result<(), ModalNativeObserverError> {
+        if modal_native_observer_poisoned() {
+            return Err(ModalNativeObserverError::HookUnavailable);
+        }
+        let mut state = self.state.try_borrow_mut().map_err(|_| {
+            poison_modal_native_observer();
+            ModalNativeObserverError::HookUnavailable
+        })?;
+        state.phase = ModalNativeObserverPhase::Draining;
+        state.barrier_posted = true;
+        let owner_hwnd = state.owner_hwnd;
+        let barrier_token = state.barrier_token;
+        drop(state);
+        // SAFETY: `owner_hwnd` is the live Winit owner retained by ProbeApp;
+        // `PostMessageW` queues the private marker and does not dispatch it here.
+        if unsafe { PostMessageW(owner_hwnd, MODAL_QUEUE_BARRIER_MESSAGE, barrier_token, 0) } == 0 {
+            if let Ok(mut state) = self.state.try_borrow_mut() {
+                state.overflowed = true;
+            } else {
+                poison_modal_native_observer();
+            }
+            return Err(ModalNativeObserverError::ObserverOverflow);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn pointer_snapshot(&self) -> (Vec<u32>, Vec<u32>) {
+        match self.state.try_borrow() {
+            Ok(state) => (
+                state.active_pointer_ids.clone(),
+                state.quarantined_pointer_ids.clone(),
+            ),
+            Err(_) => {
+                poison_modal_native_observer();
+                (Vec::new(), Vec::new())
+            }
+        }
+    }
+
+    pub(crate) fn consume_focus_callback(&mut self, focused: bool) -> Result<bool, ()> {
+        if modal_native_observer_poisoned() {
+            return Err(());
+        }
+        let mut state = self.state.try_borrow_mut().map_err(|_| {
+            poison_modal_native_observer();
+        })?;
+        match state.focus_callbacks.front().copied() {
+            None => return Ok(false),
+            Some(expected) if expected == focused => {}
+            Some(_) => {
+                state.overflowed = true;
+                return Err(());
+            }
+        }
+        state.focus_callbacks.pop_front();
+        drop(state);
+        match self.state.try_borrow_mut() {
+            Ok(mut state) => state.maybe_finish_or_post_barrier(),
+            Err(_) => {
+                poison_modal_native_observer();
+                return Err(());
+            }
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn poll_queue_barrier(&mut self) -> bool {
+        if modal_native_observer_poisoned() {
+            return false;
+        }
+        {
+            let state = match self.state.try_borrow() {
+                Ok(state) => state,
+                Err(_) => {
+                    poison_modal_native_observer();
+                    return false;
+                }
+            };
+            if state.barrier_ready {
+                return true;
+            }
+            if state.phase != ModalNativeObserverPhase::Draining
+                || !state.barrier_seen
+                || !state.active_pointer_ids.is_empty()
+                || !state.focus_callbacks.is_empty()
+                || state.overflowed
+            {
+                return false;
+            }
+        }
+        let relevant_queue_status = QS_INPUT | QS_POSTMESSAGE;
+        // SAFETY: GetQueueStatus reads this UI thread's queue and has no pointer
+        // arguments; all RefCell borrows were released before this queue check.
+        let queue_status = unsafe { GetQueueStatus(relevant_queue_status) };
+        if ((queue_status >> 16) & relevant_queue_status) != 0 || native_input_queue_has_pending() {
+            return false;
+        }
+        let mut state = match self.state.try_borrow_mut() {
+            Ok(state) => state,
+            Err(_) => {
+                poison_modal_native_observer();
+                return false;
+            }
+        };
+        if state.phase == ModalNativeObserverPhase::Draining
+            && state.barrier_seen
+            && state.active_pointer_ids.is_empty()
+            && state.focus_callbacks.is_empty()
+            && !state.overflowed
+        {
+            state.barrier_candidate = true;
+            state.barrier_ready = true;
+        }
+        state.barrier_ready
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_is_modal_owned(&self, message: &MSG) -> bool {
+        self.state.try_borrow().map_or_else(
+            |_| {
+                poison_modal_native_observer();
+                true
+            },
+            |state| {
+                state
+                    .last_removed_message
+                    .is_some_and(|(hwnd, id, wparam, lparam, modal_owned)| {
+                        hwnd == message.hwnd
+                            && id == message.message
+                            && wparam == message.wParam
+                            && lparam == message.lParam
+                            && modal_owned
+                    })
+            },
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observations(&self) -> Vec<ModalNativeObservation> {
+        match self.state.try_borrow() {
+            Ok(state) => state.observations.clone(),
+            Err(_) => {
+                poison_modal_native_observer();
+                Vec::new()
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_observation(&self) -> Option<ModalNativeObservation> {
+        match self.state.try_borrow() {
+            Ok(state) => state.observations.last().copied(),
+            Err(_) => {
+                poison_modal_native_observer();
+                None
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_focus_callbacks_for_test(&self) -> Vec<bool> {
+        match self.state.try_borrow() {
+            Ok(state) => state.focus_callbacks.iter().copied().collect(),
+            Err(_) => {
+                poison_modal_native_observer();
+                Vec::new()
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observation_trace_status(&self) -> (usize, bool, u64) {
+        match self.state.try_borrow() {
+            Ok(state) => (
+                state.observations.len(),
+                state.observation_trace_truncated,
+                state.observation_trace_dropped,
+            ),
+            Err(_) => {
+                poison_modal_native_observer();
+                (0, true, 0)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn barrier_candidate_for_test(&self) -> bool {
+        match self.state.try_borrow() {
+            Ok(state) => state.barrier_candidate,
+            Err(_) => {
+                poison_modal_native_observer();
+                false
+            }
+        }
+    }
+
+    pub(crate) fn has_overflowed(&self) -> bool {
+        if modal_native_observer_poisoned() {
+            return true;
+        }
+        match self.state.try_borrow() {
+            Ok(state) => {
+                // Keep diagnostic-trace truncation explicitly separate from
+                // ownership overflow; dropped trace rows never stop capture.
+                let _diagnostic_trace_status = (
+                    state.observation_trace_truncated,
+                    state.observation_trace_dropped,
+                );
+                state.overflowed
+            }
+            Err(_) => {
+                poison_modal_native_observer();
+                true
+            }
+        }
+    }
+}
+
+impl Drop for ModalNativeObserver {
+    fn drop(&mut self) {
+        let call_hook_removed = if self.call_window_proc_hook == 0 {
+            true
+        } else {
+            // SAFETY: This handle was installed for the current UI thread and
+            // Drop runs on that owning thread before the Winit window is released.
+            unsafe { UnhookWindowsHookEx(self.call_window_proc_hook) != 0 }
+        };
+        let get_hook_removed = if self.get_message_hook == 0 {
+            true
+        } else {
+            // SAFETY: This handle was installed for the current UI thread and
+            // Drop runs on that owning thread before the Winit window is released.
+            unsafe { UnhookWindowsHookEx(self.get_message_hook) != 0 }
+        };
+        if call_hook_removed && get_hook_removed {
+            clear_active_modal_native_observer(&self.state);
+        } else {
+            // Keep the TLS Rc installed so a stale hook can never attach to a
+            // later modal scope; every later classification fails closed.
+            poison_modal_native_observer();
+        }
+    }
+}
+
+fn clear_active_modal_native_observer(state: &Rc<RefCell<ModalNativeObserverState>>) {
+    ACTIVE_MODAL_NATIVE_OBSERVER.with(|active| {
+        let mut active = match active.try_borrow_mut() {
+            Ok(active) => active,
+            Err(_) => {
+                poison_modal_native_observer();
+                return;
+            }
+        };
+        let is_current = active
+            .as_ref()
+            .is_some_and(|current| Rc::ptr_eq(current, state));
+        if is_current {
+            *active = None;
+        } else if active.is_some() {
+            poison_modal_native_observer();
+        }
+    });
+}
+
+fn modal_record_metadata_is_owned(message: Option<HookMessageMetadata>) -> bool {
+    if modal_native_observer_poisoned() {
+        return true;
+    }
+    let Some(message) = message else {
+        return false;
+    };
+    let observer = match active_modal_native_observer_state() {
+        Ok(Some(observer)) => observer,
+        Ok(None) => return false,
+        Err(()) => return true,
+    };
+    match observer.try_borrow() {
+        Ok(state) => state.record_metadata_is_modal_owned(message),
+        Err(_) => {
+            poison_modal_native_observer();
+            true
+        }
+    }
+}
+
+fn native_input_queue_has_pending() -> bool {
+    // SAFETY: GetQueueStatus reads the current UI thread's queue and has no
+    // pointer arguments. Callers hold no observer-state borrow here.
+    let queue_status = unsafe { GetQueueStatus(QS_INPUT) };
+    if ((queue_status >> 16) & QS_INPUT) != 0 {
+        return true;
+    }
+    // These non-removing probes are an exact queue check. Any message stays in
+    // place for Winit's verified retrieval/history hook after this caller
+    // returns. WH_GETMESSAGE sees PM_NOREMOVE but deliberately records PM_REMOVE
+    // only, so a probe cannot claim pre-scope input as modal-owned.
+    let input_ranges = [
+        (WM_KEYFIRST, WM_KEYLAST),
+        (WM_MOUSEFIRST, WM_MOUSELAST),
+        (WM_INPUT_DEVICE_CHANGE, WM_INPUT_DEVICE_CHANGE),
+        (WM_POINTERDEVICECHANGE, WM_POINTERDEVICEOUTOFRANGE),
+        (0x0245, 0x024F), // WM_POINTERFIRST..WM_POINTERLAST
+        (WM_TOUCH, WM_TOUCH),
+        (WM_INPUT, WM_INPUT),
+    ];
+    input_ranges.into_iter().any(|(first, last)| {
+        // SAFETY: MSG is a plain Win32 input/output record and its all-zero
+        // state is valid before PeekMessageW writes the retrieved message.
+        let mut message: MSG = unsafe { std::mem::zeroed() };
+        // SAFETY: `message` is a valid writable MSG. PM_NOREMOVE leaves the
+        // queued input for Winit; no observer-state borrow spans this probe.
+        unsafe { PeekMessageW(&mut message, 0, first, last, PM_NOREMOVE) != 0 }
+    }) || {
+        #[cfg(test)]
+        {
+            // SAFETY: MSG's all-zero state is valid before this test-only peek.
+            let mut message: MSG = unsafe { std::mem::zeroed() };
+            // SAFETY: `message` is a valid writable MSG and this non-removing
+            // probe only checks the fixed test surrogate range.
+            unsafe {
+                PeekMessageW(
+                    &mut message,
+                    0,
+                    TEST_MODAL_POINTER_DOWN,
+                    TEST_MODAL_FOCUS_GAINED,
+                    PM_NOREMOVE,
+                ) != 0
+            }
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+}
+
+// SAFETY: USER32 invokes this callback for the verified owner thread. Its body
+// catches Rust unwinds, reads only the live MSG during the callback, and always
+// continues the installed hook chain.
+unsafe extern "system" fn modal_get_message_hook(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let handled = catch_unwind(AssertUnwindSafe(|| {
+        if code >= 0 && wparam == PM_REMOVE as WPARAM && lparam != 0 {
+            // SAFETY: WH_GETMESSAGE supplies a live MSG pointer for this callback;
+            // it is read only and never retained beyond the callback.
+            let message = unsafe { &*(lparam as *const MSG) };
+            with_active_modal_observer_for_hook(|state| {
+                state.last_removed_message = None;
+                state.observe_removed_message(message);
+            });
+        }
+    }));
+    if handled.is_err() {
+        poison_modal_native_observer_no_unwind();
+    }
+    // SAFETY: The hook chain must be continued for every message; a null hook
+    // handle is permitted because CallNextHookEx ignores this parameter.
+    unsafe { CallNextHookEx(0, code, wparam, lparam) }
+}
+
+// SAFETY: USER32 invokes this callback for the verified owner thread. Its body
+// catches Rust unwinds, reads only the live CWPSTRUCT during the callback, and
+// always continues the installed hook chain.
+unsafe extern "system" fn modal_call_window_proc_hook(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let handled = catch_unwind(AssertUnwindSafe(|| {
+        if code >= 0 && lparam != 0 {
+            // SAFETY: WH_CALLWNDPROC supplies a live CWPSTRUCT pointer for this
+            // callback; the state copies scalar values and retains no pointer.
+            let message = unsafe { &*(lparam as *const CWPSTRUCT) };
+            with_active_modal_observer_for_hook(|state| state.observe_sent_message(message));
+        }
+    }));
+    if handled.is_err() {
+        poison_modal_native_observer_no_unwind();
+    }
+    // SAFETY: The hook chain must be continued for every message; a null hook
+    // handle is permitted because CallNextHookEx ignores this parameter.
+    unsafe { CallNextHookEx(0, code, wparam, lparam) }
+}
+
+fn with_active_modal_observer_for_hook(observe: impl FnOnce(&mut ModalNativeObserverState)) {
+    let observer = match active_modal_native_observer_state() {
+        Ok(Some(observer)) => observer,
+        Ok(None) | Err(()) => {
+            poison_modal_native_observer();
+            return;
+        }
+    };
+    match observer.try_borrow_mut() {
+        Ok(mut state) => observe(&mut state),
+        Err(_) => poison_modal_native_observer(),
+    }
+}
+
+impl ModalNativeObserverState {
+    fn record_metadata_is_modal_owned(&self, message: HookMessageMetadata) -> bool {
+        self.last_removed_message
+            .is_some_and(|(hwnd, id, wparam, lparam, modal_owned)| {
+                hwnd == message.message_hwnd_raw_session_scoped
+                    && id == message.message_id_raw
+                    && wparam == message.wparam_raw
+                    && lparam == message.lparam_raw
+                    && modal_owned
+            })
+    }
+
+    fn observe_removed_message(&mut self, message: &MSG) {
+        // SAFETY: HWND is copied from the live retrieved MSG; this API asks
+        // USER32 for its owning thread and does not dereference caller memory.
+        let observed_thread = if message.hwnd == 0 {
+            self.owner_thread_id
+        } else {
+            unsafe { GetWindowThreadProcessId(message.hwnd, std::ptr::null_mut()) }
+        };
+        if observed_thread != self.owner_thread_id {
+            return;
+        }
+        if message.message == MODAL_QUEUE_BARRIER_MESSAGE
+            && message.hwnd == self.owner_hwnd
+            && message.wParam == self.barrier_token
+            && self.phase == ModalNativeObserverPhase::Draining
+        {
+            self.barrier_seen = true;
+            self.barrier_posted = false;
+            self.push_observation(
+                message.hwnd,
+                message.message,
+                None,
+                None,
+                false,
+                None,
+                false,
+            );
+            self.maybe_finish_or_post_barrier();
+            return;
+        }
+        #[cfg(test)]
+        if matches!(
+            message.message,
+            TEST_MODAL_FOCUS_LOST | TEST_MODAL_FOCUS_GAINED
+        ) {
+            self.observe_test_focus_message(message.hwnd, message.message);
+            return;
+        }
+        #[cfg(test)]
+        if let Some(event) = test_modal_pointer_event(message.message) {
+            self.observe_pointer_message(
+                message.hwnd,
+                message.message,
+                message.wParam,
+                message.lParam,
+                (message.wParam & 0xffff) as u32,
+                event,
+            );
+            return;
+        }
+        if let Some(kind) = pointer_message_kind(message.message) {
+            let pointer_id = (message.wParam & 0xffff) as u32;
+            self.observe_pointer_message(
+                message.hwnd,
+                message.message,
+                message.wParam,
+                message.lParam,
+                pointer_id,
+                kind.into(),
+            );
+            return;
+        }
+        if message.message == WM_POINTERCAPTURECHANGED {
+            // Win32 reports capture loss separately from physical WM_POINTERUP;
+            // clear only the observer's wait state and keep the ID quarantined.
+            let pointer_id = (message.wParam & 0xffff) as u32;
+            self.observe_pointer_message(
+                message.hwnd,
+                message.message,
+                message.wParam,
+                message.lParam,
+                pointer_id,
+                ModalPointerEvent::CaptureChanged,
+            );
+            return;
+        }
+        if let Some((_, has_pointer_id)) = direct_lifecycle_message(message.message) {
+            let pointer_id = has_pointer_id.then_some((message.wParam & 0xffff) as u32);
+            self.observe_lifecycle_message(
+                message.hwnd,
+                message.message,
+                message.wParam,
+                message.lParam,
+                pointer_id,
+            );
+            return;
+        }
+        if let Some(kind) = promoted_mouse_pointer_message(message) {
+            self.observe_pointer_message(
+                message.hwnd,
+                message.message,
+                message.wParam,
+                message.lParam,
+                kind.0,
+                kind.1.into(),
+            );
+        }
+        self.maybe_finish_or_post_barrier();
+    }
+
+    fn observe_lifecycle_message(
+        &mut self,
+        hwnd: HWND,
+        message_id: u32,
+        message_wparam: WPARAM,
+        message_lparam: LPARAM,
+        pointer_id: Option<u32>,
+    ) {
+        if self.phase == ModalNativeObserverPhase::Preflight {
+            self.preflight_native_activity = true;
+            return;
+        }
+        let modal_owned = self.phase == ModalNativeObserverPhase::Dialog
+            || pointer_id.is_some_and(|id| {
+                self.quarantined_pointer_ids.contains(&id) || self.active_pointer_ids.contains(&id)
+            });
+        if modal_owned && let Some(pointer_id) = pointer_id {
+            self.remember_quarantined_pointer_id(pointer_id);
+        }
+        self.push_observation(hwnd, message_id, pointer_id, None, false, None, modal_owned);
+        self.last_removed_message = Some((
+            hwnd,
+            message_id,
+            message_wparam,
+            message_lparam,
+            modal_owned,
+        ));
+        self.maybe_finish_or_post_barrier();
+    }
+
+    fn observe_sent_message(&mut self, message: &CWPSTRUCT) {
+        if message.hwnd != self.owner_hwnd {
+            return;
+        }
+        let previous_active_focus = self.focus_active && self.focus_within_window;
+        match message.message {
+            WM_NCACTIVATE => {
+                self.focus_active = message.wParam != 0;
+            }
+            WM_SETFOCUS => {
+                self.focus_within_window = true;
+            }
+            WM_KILLFOCUS => {
+                self.focus_within_window = false;
+            }
+            #[cfg(test)]
+            TEST_MODAL_FOCUS_LOST => {
+                self.focus_within_window = false;
+            }
+            #[cfg(test)]
+            TEST_MODAL_FOCUS_GAINED => {
+                self.focus_within_window = true;
+            }
+            _ => return,
+        }
+        let focused_state = self.focus_active && self.focus_within_window;
+        if previous_active_focus == focused_state {
+            return;
+        }
+        match self.phase {
+            ModalNativeObserverPhase::Preflight => {
+                self.preflight_native_activity = true;
+            }
+            ModalNativeObserverPhase::Dialog => {
+                if self.focus_callbacks.back().copied() != Some(focused_state)
+                    && self.focus_callbacks.len() < MAX_MODAL_POINTER_IDS
+                    && self.focus_callbacks.try_reserve(1).is_ok()
+                {
+                    self.focus_callbacks.push_back(focused_state);
+                } else if self.focus_callbacks.back().copied() != Some(focused_state) {
+                    self.overflowed = true;
+                }
+                self.push_observation(
+                    message.hwnd,
+                    message.message,
+                    None,
+                    None,
+                    false,
+                    Some(focused_state),
+                    true,
+                );
+            }
+            ModalNativeObserverPhase::Draining => {
+                self.push_observation(
+                    message.hwnd,
+                    message.message,
+                    None,
+                    None,
+                    false,
+                    Some(focused_state),
+                    false,
+                );
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn observe_test_focus_message(&mut self, hwnd: HWND, message_id: u32) {
+        let focused_state = message_id == TEST_MODAL_FOCUS_GAINED;
+        self.focus_within_window = focused_state;
+        if self.phase == ModalNativeObserverPhase::Dialog {
+            if self.focus_callbacks.len() >= MAX_MODAL_POINTER_IDS
+                || self.focus_callbacks.try_reserve(1).is_err()
+            {
+                self.overflowed = true;
+                return;
+            }
+            self.focus_callbacks.push_back(focused_state);
+        }
+        self.push_observation(
+            hwnd,
+            message_id,
+            None,
+            None,
+            false,
+            Some(focused_state),
+            self.phase == ModalNativeObserverPhase::Dialog,
+        );
+    }
+
+    fn observe_pointer_message(
+        &mut self,
+        hwnd: HWND,
+        message_id: u32,
+        message_wparam: WPARAM,
+        message_lparam: LPARAM,
+        pointer_id: u32,
+        pointer_event: ModalPointerEvent,
+    ) {
+        if pointer_id == 0 {
+            self.overflowed = true;
+            return;
+        }
+        let phase = self.phase;
+        if phase == ModalNativeObserverPhase::Preflight {
+            self.preflight_native_activity = true;
+            return;
+        }
+        let already_quarantined = self.quarantined_pointer_ids.contains(&pointer_id);
+        let already_active = self.active_pointer_ids.contains(&pointer_id);
+        let already_eligible = self.eligible_pointer_ids.contains(&pointer_id);
+        let modal_owned = match phase {
+            ModalNativeObserverPhase::Preflight => true,
+            ModalNativeObserverPhase::Dialog => true,
+            ModalNativeObserverPhase::Draining if hwnd != self.owner_hwnd => true,
+            ModalNativeObserverPhase::Draining => match pointer_event {
+                // Only a fresh Down addressed to the exact Winit canvas HWND
+                // can begin canonical capture after the modal boundary.
+                ModalPointerEvent::Down if !already_active => {
+                    self.quarantined_pointer_ids
+                        .retain(|candidate| *candidate != pointer_id);
+                    !self.remember_eligible_pointer_id(pointer_id)
+                        || !self.remember_active_pointer_id(pointer_id)
+                }
+                ModalPointerEvent::Update | ModalPointerEvent::Up
+                    if already_eligible && !already_quarantined =>
+                {
+                    false
+                }
+                ModalPointerEvent::CaptureChanged if already_eligible && !already_quarantined => {
+                    false
+                }
+                // Update, Up, and capture loss without an eligible owner Down
+                // remain quarantined; message arrival alone cannot start a stroke.
+                _ => true,
+            },
+        };
+        if phase == ModalNativeObserverPhase::Dialog {
+            self.remember_quarantined_pointer_id(pointer_id);
+            match pointer_event {
+                ModalPointerEvent::Down => {
+                    self.remember_active_pointer_id(pointer_id);
+                }
+                ModalPointerEvent::Up | ModalPointerEvent::CaptureChanged => {
+                    self.active_pointer_ids
+                        .retain(|candidate| *candidate != pointer_id);
+                }
+                ModalPointerEvent::Update => {}
+            }
+        } else if phase == ModalNativeObserverPhase::Draining && modal_owned {
+            self.eligible_pointer_ids
+                .retain(|candidate| *candidate != pointer_id);
+            self.remember_quarantined_pointer_id(pointer_id);
+            match pointer_event {
+                ModalPointerEvent::Down => {
+                    self.remember_active_pointer_id(pointer_id);
+                }
+                ModalPointerEvent::Up | ModalPointerEvent::CaptureChanged => {
+                    self.active_pointer_ids
+                        .retain(|candidate| *candidate != pointer_id);
+                }
+                ModalPointerEvent::Update => {}
+            }
+        } else if phase == ModalNativeObserverPhase::Draining {
+            match pointer_event {
+                ModalPointerEvent::Down => {}
+                ModalPointerEvent::Update => {}
+                ModalPointerEvent::Up => {
+                    self.active_pointer_ids
+                        .retain(|candidate| *candidate != pointer_id);
+                    self.eligible_pointer_ids
+                        .retain(|candidate| *candidate != pointer_id);
+                }
+                ModalPointerEvent::CaptureChanged => {
+                    // Capture loss cancels active ownership; it is not a physical
+                    // Up. Future retargeted messages for the ID stay quarantined.
+                    self.active_pointer_ids
+                        .retain(|candidate| *candidate != pointer_id);
+                    self.eligible_pointer_ids
+                        .retain(|candidate| *candidate != pointer_id);
+                    self.remember_quarantined_pointer_id(pointer_id);
+                }
+            }
+        }
+        let pointer_kind = match pointer_event {
+            ModalPointerEvent::Down => Some(PointerMessageKind::Down),
+            ModalPointerEvent::Update => Some(PointerMessageKind::Update),
+            ModalPointerEvent::Up => Some(PointerMessageKind::Up),
+            ModalPointerEvent::CaptureChanged => None,
+        };
+        self.push_observation(
+            hwnd,
+            message_id,
+            Some(pointer_id),
+            pointer_kind,
+            pointer_event == ModalPointerEvent::CaptureChanged,
+            None,
+            modal_owned,
+        );
+        self.last_removed_message = Some((
+            hwnd,
+            message_id,
+            message_wparam,
+            message_lparam,
+            modal_owned,
+        ));
+        self.maybe_finish_or_post_barrier();
+    }
+
+    fn remember_quarantined_pointer_id(&mut self, pointer_id: u32) {
+        if self.quarantined_pointer_ids.contains(&pointer_id) {
+            return;
+        }
+        if self.quarantined_pointer_ids.len() >= MAX_MODAL_POINTER_IDS
+            || self.quarantined_pointer_ids.try_reserve(1).is_err()
+        {
+            self.overflowed = true;
+        } else {
+            self.quarantined_pointer_ids.push(pointer_id);
+        }
+    }
+
+    fn remember_active_pointer_id(&mut self, pointer_id: u32) -> bool {
+        if self.active_pointer_ids.contains(&pointer_id) {
+            return true;
+        }
+        if self.active_pointer_ids.len() >= MAX_MODAL_POINTER_IDS
+            || self.active_pointer_ids.try_reserve(1).is_err()
+        {
+            self.overflowed = true;
+            false
+        } else {
+            self.active_pointer_ids.push(pointer_id);
+            true
+        }
+    }
+
+    fn remember_eligible_pointer_id(&mut self, pointer_id: u32) -> bool {
+        if self.eligible_pointer_ids.contains(&pointer_id) {
+            return true;
+        }
+        if self.eligible_pointer_ids.len() >= MAX_MODAL_POINTER_IDS
+            || self.eligible_pointer_ids.try_reserve(1).is_err()
+        {
+            self.overflowed = true;
+            false
+        } else {
+            self.eligible_pointer_ids.push(pointer_id);
+            true
+        }
+    }
+
+    // Keep the independently observed native fields explicit in this private trace helper.
+    #[allow(clippy::too_many_arguments)]
+    fn push_observation(
+        &mut self,
+        hwnd: HWND,
+        message_id_raw: u32,
+        pointer_id: Option<u32>,
+        pointer_kind: Option<PointerMessageKind>,
+        pointer_capture_changed: bool,
+        focused_state: Option<bool>,
+        modal_owned: bool,
+    ) {
+        let sequence = self.observation_sequence.get();
+        let Some(next_sequence) = sequence.checked_add(1) else {
+            self.overflowed = true;
+            return;
+        };
+        self.observation_sequence.set(next_sequence);
+        if self.observations.len() >= MAX_MODAL_NATIVE_OBSERVATIONS
+            || self.observations.try_reserve(1).is_err()
+        {
+            self.observation_trace_truncated = true;
+            self.observation_trace_dropped = self.observation_trace_dropped.saturating_add(1);
+            return;
+        }
+        self.observations.push(ModalNativeObservation {
+            sequence,
+            thread_id: self.owner_thread_id,
+            hwnd_raw_session_scoped: hwnd,
+            message_id_raw,
+            pointer_id,
+            pointer_kind,
+            pointer_capture_changed,
+            focused_state,
+            modal_owned,
+        });
+    }
+
+    fn maybe_finish_or_post_barrier(&mut self) {
+        if self.phase != ModalNativeObserverPhase::Draining
+            || self.overflowed
+            || !self.active_pointer_ids.is_empty()
+            || !self.focus_callbacks.is_empty()
+        {
+            return;
+        }
+        let relevant_queue_status = QS_INPUT | QS_POSTMESSAGE;
+        // SAFETY: This reads the current UI thread's queue; no API here removes
+        // input or pumps messages while observer state is borrowed.
+        let queue_status = unsafe { GetQueueStatus(relevant_queue_status) };
+        if ((queue_status >> 16) & relevant_queue_status) != 0 {
+            return;
+        }
+        if self.barrier_seen {
+            self.barrier_candidate = true;
+            return;
+        }
+        if self.barrier_posted {
+            return;
+        }
+        // SAFETY: `owner_hwnd` remains live for the observer lifetime and this
+        // queues a private marker without invoking its window procedure inline.
+        let post = unsafe {
+            PostMessageW(
+                self.owner_hwnd,
+                MODAL_QUEUE_BARRIER_MESSAGE,
+                self.barrier_token,
+                0,
+            )
+        };
+        if post == 0 {
+            self.overflowed = true;
+        } else {
+            self.barrier_posted = true;
+        }
+    }
+}
+
+fn promoted_mouse_pointer_message(message: &MSG) -> Option<(u32, PointerMessageKind)> {
+    if !matches!(
+        message.message,
+        WM_LBUTTONDOWN | WM_LBUTTONUP | windows_sys::Win32::UI::WindowsAndMessaging::WM_MOUSEMOVE
+    ) {
+        return None;
+    }
+    // SAFETY: This is called synchronously from WH_GETMESSAGE for the current
+    // mouse MSG, so USER32 still exposes that message's promotion tag.
+    let extra_info = unsafe { GetMessageExtraInfo() };
+    match mouse_message_origin_from_extra_info(Some(extra_info)) {
+        MouseMessageOrigin::PenPromoted { cursor_id }
+        | MouseMessageOrigin::TouchPromoted { cursor_id } => {
+            let kind = match message.message {
+                WM_LBUTTONDOWN => PointerMessageKind::Down,
+                WM_LBUTTONUP => PointerMessageKind::Up,
+                _ => PointerMessageKind::Update,
+            };
+            Some((cursor_id, kind))
+        }
+        MouseMessageOrigin::Unknown => None,
+    }
+}
+
+#[cfg(test)]
+fn test_modal_pointer_event(message_id: u32) -> Option<ModalPointerEvent> {
+    match message_id {
+        TEST_MODAL_POINTER_DOWN => Some(ModalPointerEvent::Down),
+        TEST_MODAL_POINTER_UPDATE => Some(ModalPointerEvent::Update),
+        TEST_MODAL_POINTER_UP => Some(ModalPointerEvent::Up),
+        TEST_MODAL_POINTER_CAPTURE_CHANGED => Some(ModalPointerEvent::CaptureChanged),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ProbeSummary {
     pub capture_mode: CaptureMode,
@@ -839,7 +2108,6 @@ pub(crate) enum StorageLimit {
     Samples,
     NativeHistory,
     Allocation,
-    SessionOutput,
     ProjectWriter,
     ProjectIncomplete,
     Multiple,
@@ -848,6 +2116,11 @@ pub(crate) enum StorageLimit {
 #[derive(Debug, Default)]
 pub(crate) struct ProbeState {
     records: Vec<ProbeRecord>,
+    record_observation_sequences: Vec<u64>,
+    record_modal_ownership: Vec<bool>,
+    record_observation_sequence: Rc<Cell<u64>>,
+    observation_sequence_exhausted: bool,
+    modal_observation_scope: Option<ModalObservationScope>,
     pending_samples: u64,
     summary: ProbeSummary,
     public_pointer_type_api: Option<GetPointerTypeFn>,
@@ -1112,21 +2385,59 @@ impl ProbeState {
         &self.records
     }
 
+    pub(crate) fn pending_record_observation_sequences(&self) -> &[u64] {
+        &self.record_observation_sequences
+    }
+
+    pub(crate) fn pending_record_is_modal_owned(&self, index: usize) -> bool {
+        self.record_modal_ownership
+            .get(index)
+            .copied()
+            .unwrap_or(true)
+    }
+
+    pub(crate) fn pending_record_modal_ownership(&self) -> &[bool] {
+        &self.record_modal_ownership
+    }
+
+    pub(crate) fn observation_sequence_handle(&self) -> Rc<Cell<u64>> {
+        self.record_observation_sequence.clone()
+    }
+
+    pub(crate) fn begin_modal_observation(&mut self) -> Option<u64> {
+        if self.modal_observation_scope.is_some() || self.observation_sequence_exhausted {
+            return None;
+        }
+        self.modal_observation_scope = Some(ModalObservationScope {
+            start_sequence: self.record_observation_sequence.get(),
+            start_record_index: self.records.len(),
+            overflowed: false,
+        });
+        Some(self.record_observation_sequence.get())
+    }
+
+    pub(crate) fn end_modal_observation(&mut self) -> Option<ModalObservationFence> {
+        let scope = self.modal_observation_scope.take()?;
+        Some(ModalObservationFence {
+            start_sequence: scope.start_sequence,
+            end_sequence_exclusive: self.record_observation_sequence.get(),
+            start_record_index: scope.start_record_index,
+            overflowed: scope.overflowed || self.observation_sequence_exhausted,
+        })
+    }
+
     pub(crate) fn clear_pending_records_after_write(&mut self) {
         self.records.clear();
+        self.record_observation_sequences.clear();
+        self.record_modal_ownership.clear();
         self.pending_samples = 0;
     }
 
-    pub(crate) fn mark_session_output_failed(&mut self, stage: SessionOutputStage) {
+    pub(crate) fn record_session_output_failure(&mut self, stage: SessionOutputStage) {
         let issue = CaptureIssue::SessionOutputFailed { stage };
         self.summary.issues = self.summary.issues.saturating_add(1);
         self.summary.latest_startup_issue = Some(issue);
         self.summary.latest_incomplete_issue = Some(issue);
-        self.summary.storage_limit = Some(if self.summary.storage_limit.is_some() {
-            StorageLimit::Multiple
-        } else {
-            StorageLimit::SessionOutput
-        });
     }
 
     pub(crate) fn mark_project_writer_backpressure(
@@ -1169,6 +2480,35 @@ impl ProbeState {
     }
 
     fn record_with_limits(&mut self, record: ProbeRecord, max_records: usize, max_samples: u64) {
+        self.record_with_limits_and_modal_ownership(record, max_records, max_samples, false);
+    }
+
+    pub(crate) fn record_with_modal_ownership(&mut self, record: ProbeRecord, modal_owned: bool) {
+        self.record_with_limits_and_modal_ownership(
+            record,
+            MAX_RETAINED_RECORDS,
+            MAX_RETAINED_SAMPLES,
+            modal_owned,
+        );
+    }
+
+    fn record_with_limits_and_modal_ownership(
+        &mut self,
+        record: ProbeRecord,
+        max_records: usize,
+        max_samples: u64,
+        modal_owned: bool,
+    ) {
+        let observation_sequence = self.record_observation_sequence.get();
+        let Some(next_sequence) = observation_sequence.checked_add(1) else {
+            self.observation_sequence_exhausted = true;
+            if let Some(scope) = self.modal_observation_scope.as_mut() {
+                scope.overflowed = true;
+            }
+            return;
+        };
+        self.record_observation_sequence.set(next_sequence);
+        let modal_owned = modal_owned || self.modal_observation_scope.is_some();
         if !self.can_capture() {
             return;
         }
@@ -1261,7 +2601,10 @@ impl ProbeState {
             return;
         }
 
-        if self.records.try_reserve(1).is_err() {
+        if self.records.try_reserve(1).is_err()
+            || self.record_observation_sequences.try_reserve(1).is_err()
+            || self.record_modal_ownership.try_reserve(1).is_err()
+        {
             let requested_records = self.summary.records_retained.saturating_add(1);
             self.account_record_allocation_failure(
                 &record,
@@ -1389,6 +2732,8 @@ impl ProbeState {
             }
         }
         self.records.push(record);
+        self.record_observation_sequences.push(observation_sequence);
+        self.record_modal_ownership.push(modal_owned);
         self.summary.records_retained = self.summary.records_retained.saturating_add(1);
         self.pending_samples = self.pending_samples.saturating_add(incoming_samples);
 
@@ -1917,23 +3262,26 @@ pub(crate) fn install_message_hook(
         if let Some(metadata) = message_metadata
             && let Some((kind, has_pointer_id)) = direct_lifecycle_message(metadata.message_id_raw)
         {
-            probe_state.record(ProbeRecord::Lifecycle(LifecycleEventRecord {
-                source: CaptureSource::DirectWin32Lifecycle,
-                kind,
-                app_observed_elapsed_ns: hook_observed_elapsed_ns,
-                message_id_raw: Some(metadata.message_id_raw),
-                message_hwnd_raw_session_scoped: Some(metadata.message_hwnd_raw_session_scoped),
-                wparam_raw: Some(metadata.wparam_raw),
-                lparam_raw: Some(metadata.lparam_raw),
-                native_message_time_ms_raw: metadata.message_time_ms_raw,
-                pointer_id_raw: has_pointer_id.then_some(metadata.pointer_id),
-                winit_device_id_debug: None,
-                event_loop_wait_start_elapsed_ns: None,
-                event_loop_requested_resume_elapsed_ns: None,
-                event_loop_wake_lateness_ns: None,
-                controlled_stall_duration_ns: None,
-                issue_debug: None,
-            }));
+            probe_state.record_with_modal_ownership(
+                ProbeRecord::Lifecycle(LifecycleEventRecord {
+                    source: CaptureSource::DirectWin32Lifecycle,
+                    kind,
+                    app_observed_elapsed_ns: hook_observed_elapsed_ns,
+                    message_id_raw: Some(metadata.message_id_raw),
+                    message_hwnd_raw_session_scoped: Some(metadata.message_hwnd_raw_session_scoped),
+                    wparam_raw: Some(metadata.wparam_raw),
+                    lparam_raw: Some(metadata.lparam_raw),
+                    native_message_time_ms_raw: metadata.message_time_ms_raw,
+                    pointer_id_raw: has_pointer_id.then_some(metadata.pointer_id),
+                    winit_device_id_debug: None,
+                    event_loop_wait_start_elapsed_ns: None,
+                    event_loop_requested_resume_elapsed_ns: None,
+                    event_loop_wake_lateness_ns: None,
+                    controlled_stall_duration_ns: None,
+                    issue_debug: None,
+                }),
+                modal_record_metadata_is_owned(message_metadata),
+            );
         }
         if !probe_state.can_capture() {
             if mode == CaptureMode::Wintab {
@@ -1960,7 +3308,10 @@ pub(crate) fn install_message_hook(
                     )
                 };
                 if let Some(record) = record {
-                    probe_state.record(record);
+                    probe_state.record_with_modal_ownership(
+                        record,
+                        modal_record_metadata_is_owned(message_metadata),
+                    );
                 }
             }
             CaptureMode::Wintab => {
@@ -2445,19 +3796,24 @@ fn pointer_message_kind(message_id: u32) -> Option<PointerMessageKind> {
 mod tests {
     use super::{
         CaptureIssue, CaptureSource, CoordinateSpace, CoordinateUnits, DirectPenHistoryBatch,
-        HistoryBufferDecision, HistoryCountError, HookMessageMetadata, MAX_HISTORY_ENTRIES,
-        MouseMessageOrigin, NativeApi, PointerAttribution, PointerMessageKind, PressureValidity,
-        ProbeRecord, ProbeState, PublicEventCapability, PublicMessageAssociation,
-        PublicPenClassification, PublicUnclassifiedReason, PublicWinitEventData,
-        PublicWinitEventRecord, RawPoint, RawScreenPosition, SampleValidationIssue,
-        SessionOutputStage, StorageLimit, TouchPhase, WintabContextConfig, WintabCoordinateSpace,
+        HistoryBufferDecision, HistoryCountError, HookMessageMetadata, LifecycleEventKind,
+        LifecycleEventRecord, MAX_HISTORY_ENTRIES, MAX_MODAL_NATIVE_OBSERVATIONS,
+        MODAL_QUEUE_BARRIER_MESSAGE, ModalNativeObserver, ModalPointerEvent, MouseMessageOrigin,
+        NativeApi, PointerAttribution, PointerMessageKind, PressureValidity, ProbeRecord,
+        ProbeState, PublicEventCapability, PublicMessageAssociation, PublicPenClassification,
+        PublicUnclassifiedReason, PublicWinitEventData, PublicWinitEventRecord, RawPoint,
+        RawScreenPosition, SampleValidationIssue, SessionOutputStage, StorageLimit,
+        TEST_MODAL_DRAIN_DONE, TEST_MODAL_FOCUS_GAINED, TEST_MODAL_FOCUS_LOST,
+        TEST_MODAL_POINTER_CAPTURE_CHANGED, TEST_MODAL_POINTER_DOWN, TEST_MODAL_POINTER_UP,
+        TEST_MODAL_POINTER_UPDATE, TouchPhase, WintabContextConfig, WintabCoordinateSpace,
         WintabIssue, WintabPacketBatch, WintabPacketSample, WintabPacketTimeMode, WintabStatus,
         ensure_native_history_fits, history_buffer_decision, hook_message_metadata,
-        mouse_message_origin_from_extra_info, normalize_newest_first, own_sample,
-        pressure_validity,
+        modal_record_metadata_is_owned, mouse_message_origin_from_extra_info,
+        normalize_newest_first, own_sample, pressure_validity, test_modal_pointer_event,
     };
     use windows_sys::Win32::{
-        Foundation::BOOL,
+        Foundation::{BOOL, HWND},
+        System::Threading::GetCurrentThreadId,
         UI::Input::Pointer::POINTER_PEN_INFO,
         UI::WindowsAndMessaging::{
             MSG, PEN_MASK_PRESSURE, POINTER_INPUT_TYPE, PT_PEN, PT_TOUCH, WM_LBUTTONDOWN,
@@ -2787,6 +4143,69 @@ mod tests {
     }
 
     #[test]
+    fn modal_fence_uses_observation_order_and_tracks_focus_and_pointer_contact() {
+        let mut state = ProbeState::default();
+        state.record(direct_batch(1, 10));
+        let start = state.begin_modal_observation().unwrap();
+
+        for (sequence, kind) in [
+            (11, PointerMessageKind::Down),
+            (12, PointerMessageKind::Update),
+            (13, PointerMessageKind::Up),
+        ] {
+            let ProbeRecord::DirectPenHistory(mut batch) = direct_batch(1, sequence) else {
+                unreachable!();
+            };
+            batch.message_kind = kind;
+            state.record(ProbeRecord::DirectPenHistory(batch));
+        }
+        state.record(ProbeRecord::Lifecycle(LifecycleEventRecord {
+            source: CaptureSource::PublicWinitWindowEvent,
+            kind: LifecycleEventKind::WindowFocusLost,
+            app_observed_elapsed_ns: 14,
+            message_id_raw: None,
+            message_hwnd_raw_session_scoped: None,
+            wparam_raw: None,
+            lparam_raw: None,
+            native_message_time_ms_raw: None,
+            pointer_id_raw: None,
+            winit_device_id_debug: None,
+            event_loop_wait_start_elapsed_ns: None,
+            event_loop_requested_resume_elapsed_ns: None,
+            event_loop_wake_lateness_ns: None,
+            controlled_stall_duration_ns: None,
+            issue_debug: None,
+        }));
+
+        let fence = state.end_modal_observation().unwrap();
+        assert_eq!(start, 1);
+        assert_eq!(fence.start_sequence, 1);
+        assert_eq!(fence.end_sequence_exclusive, 5);
+        assert_eq!(fence.start_record_index, 1);
+        assert!(!fence.overflowed);
+        assert_eq!(
+            state.pending_record_observation_sequences(),
+            &[0, 1, 2, 3, 4]
+        );
+        for index in 1..5 {
+            assert!(state.pending_record_is_modal_owned(index));
+        }
+    }
+
+    #[test]
+    fn modal_fence_keeps_pre_scope_records_outside_its_owned_range() {
+        let mut state = ProbeState::default();
+        state.record(api_error_record(1));
+        state.begin_modal_observation().unwrap();
+        state.record(api_error_record(2));
+
+        let fence = state.end_modal_observation().unwrap();
+        assert_eq!(fence.start_record_index, 1);
+        assert!(!state.pending_record_is_modal_owned(0));
+        assert!(state.pending_record_is_modal_owned(1));
+    }
+
+    #[test]
     fn public_event_records_obey_the_shared_record_cap() {
         let mut state = ProbeState::default();
         state.record_with_limits(public_touch_record(1), 1, 8);
@@ -2824,14 +4243,11 @@ mod tests {
     }
 
     #[test]
-    fn session_output_failure_marks_capture_incomplete_and_stops_input() {
+    fn session_output_failure_is_visible_without_stopping_canonical_capture() {
         let mut state = ProbeState::default();
-        state.mark_session_output_failed(SessionOutputStage::Write);
-        assert!(!state.can_capture());
-        assert_eq!(
-            state.summary().storage_limit,
-            Some(StorageLimit::SessionOutput)
-        );
+        state.record_session_output_failure(SessionOutputStage::Write);
+        assert!(state.can_capture());
+        assert_eq!(state.summary().storage_limit, None);
         assert_eq!(
             state.summary().latest_startup_issue,
             Some(CaptureIssue::SessionOutputFailed {
@@ -3379,5 +4795,528 @@ mod tests {
             }
             _ => panic!("public event source tag changed"),
         }
+    }
+
+    #[cfg(windows)]
+    struct ModalObserverTestWindow(HWND);
+
+    #[cfg(windows)]
+    impl Drop for ModalObserverTestWindow {
+        fn drop(&mut self) {
+            // SAFETY: This test-owned HWND is created and destroyed on the
+            // current thread; its owner object outlives every modal observer.
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0) };
+        }
+    }
+
+    #[cfg(windows)]
+    fn create_modal_observer_test_window() -> ModalObserverTestWindow {
+        use windows_sys::Win32::{
+            System::LibraryLoader::GetModuleHandleW,
+            UI::WindowsAndMessaging::{CreateWindowExW, WS_POPUP},
+        };
+        let class_name: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let window_name: Vec<u16> = "LassoInk modal observer test owner\0"
+            .encode_utf16()
+            .collect();
+        // SAFETY: A null module name requests the current process module handle.
+        let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
+        assert_ne!(instance, 0);
+        // SAFETY: Both strings are NUL-terminated UTF-16; STATIC is a system
+        // window class and the returned HWND is owned by the test wrapper.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                window_name.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                8,
+                8,
+                0,
+                0,
+                instance,
+                std::ptr::null(),
+            )
+        };
+        assert_ne!(hwnd, 0);
+        ModalObserverTestWindow(hwnd)
+    }
+
+    #[cfg(windows)]
+    fn message_box_driver(
+        caption: Vec<u16>,
+        owner_thread_id: u32,
+    ) -> std::thread::JoinHandle<Option<(HWND, u32)>> {
+        std::thread::spawn(move || {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                FindWindowW, GetWindowThreadProcessId, IDCANCEL, PostMessageW, WM_COMMAND,
+            };
+            let dialog_class: Vec<u16> = "#32770\0".encode_utf16().collect();
+            for _ in 0..600 {
+                // SAFETY: The lookup uses NUL-terminated class/caption strings;
+                // the returned dialog HWND is used only while MessageBox is live.
+                let dialog = unsafe { FindWindowW(dialog_class.as_ptr(), caption.as_ptr()) };
+                if dialog != 0 {
+                    // SAFETY: The dialog was just found and remains live until
+                    // this helper posts its Cancel command.
+                    let dialog_thread_id =
+                        unsafe { GetWindowThreadProcessId(dialog, std::ptr::null_mut()) };
+                    let pointer_messages = [
+                        (TEST_MODAL_POINTER_DOWN, 43_usize),
+                        (TEST_MODAL_POINTER_UPDATE, 43),
+                        (TEST_MODAL_POINTER_DOWN, 44),
+                        (TEST_MODAL_POINTER_UPDATE, 44),
+                        (TEST_MODAL_POINTER_UP, 44),
+                        (TEST_MODAL_FOCUS_LOST, 0),
+                        (TEST_MODAL_FOCUS_GAINED, 0),
+                    ];
+                    let mut posted_all = true;
+                    // SAFETY: This dialog HWND is live and same-process. Fixed
+                    // WM_APP values are synthetic test input only.
+                    for (message, pointer_id) in pointer_messages {
+                        posted_all &= unsafe { PostMessageW(dialog, message, pointer_id, 0) } != 0;
+                    }
+                    // SAFETY: The dialog remains live until the queued command is
+                    // delivered by its owner-thread modal loop.
+                    let closed = unsafe { PostMessageW(dialog, WM_COMMAND, IDCANCEL as usize, 0) };
+                    if !posted_all || closed == 0 {
+                        // SAFETY: This targets the known UI thread to prevent a
+                        // fixture deadlock if its synthetic posts fail.
+                        unsafe {
+                            windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                                owner_thread_id,
+                                windows_sys::Win32::UI::WindowsAndMessaging::WM_QUIT,
+                                0,
+                                0,
+                            );
+                        }
+                    }
+                    return Some((dialog, dialog_thread_id));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            // SAFETY: This targets the known UI thread to prevent a fixture
+            // deadlock if no matching MessageBox appears.
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                    owner_thread_id,
+                    windows_sys::Win32::UI::WindowsAndMessaging::WM_QUIT,
+                    0,
+                    0,
+                );
+            }
+            None
+        })
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "guarded hosted Windows nested native modal observer regression"]
+    fn hosted_nested_modal_pump_quarantines_modal_and_late_pointer_messages() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, GetMessageW, GetWindowThreadProcessId, IDCANCEL, MB_OKCANCEL,
+            MB_TASKMODAL, MessageBoxW, PostMessageW, TranslateMessage,
+        };
+        crate::require_native_ui_test_opt_in();
+
+        let owner = create_modal_observer_test_window();
+        let non_owner = create_modal_observer_test_window();
+        // SAFETY: The test windows and modal observer are created on this thread.
+        let owner_thread_id = unsafe { GetCurrentThreadId() };
+        assert_eq!(
+            // SAFETY: The second test HWND is live and remains owned through
+            // this assertion and the post-modal queue fixture.
+            unsafe { GetWindowThreadProcessId(non_owner.0, std::ptr::null_mut()) },
+            owner_thread_id
+        );
+        let mut probe = ProbeState::default();
+        let pre_modal_tail = direct_batch(1, 1);
+        probe.record(pre_modal_tail.clone());
+        let mut observer =
+            ModalNativeObserver::start_for_test(owner.0, &[], probe.observation_sequence_handle())
+                .unwrap();
+        assert!(observer.preflight_queue_is_clear());
+        observer.begin_dialog().unwrap();
+        let scope_start = probe.begin_modal_observation().unwrap();
+
+        let caption: Vec<u16> = "LassoInk modal observer nested pump fixture\0"
+            .encode_utf16()
+            .collect();
+        let text: Vec<u16> = "Fixed synthetic modal observer test\0"
+            .encode_utf16()
+            .collect();
+        let driver = message_box_driver(caption.clone(), owner_thread_id);
+        let mut dialog_open = false;
+        // SAFETY: The owner HWND is live on this UI thread and both strings are
+        // NUL-terminated UTF-16; MessageBox runs its native nested message pump.
+        let result = crate::with_owned_modal_flag(&mut dialog_open, || unsafe {
+            MessageBoxW(
+                owner.0,
+                text.as_ptr(),
+                caption.as_ptr(),
+                MB_OKCANCEL | MB_TASKMODAL,
+            )
+        })
+        .unwrap();
+        assert_eq!(result, IDCANCEL);
+        assert!(!dialog_open);
+        let (dialog_hwnd, dialog_thread_id) = driver
+            .join()
+            .unwrap()
+            .expect("test MessageBox did not appear");
+        assert_eq!(dialog_thread_id, owner_thread_id);
+
+        let modal_observations = observer.observations();
+        let synthetic_modal_inputs = modal_observations
+            .iter()
+            .filter(|observation| {
+                matches!(
+                    observation.message_id_raw,
+                    TEST_MODAL_POINTER_DOWN
+                        | TEST_MODAL_POINTER_UPDATE
+                        | TEST_MODAL_POINTER_UP
+                        | TEST_MODAL_FOCUS_LOST
+                        | TEST_MODAL_FOCUS_GAINED
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(synthetic_modal_inputs.len(), 7);
+        assert!(synthetic_modal_inputs.iter().all(|observation| {
+            observation.thread_id == owner_thread_id
+                && observation.hwnd_raw_session_scoped == dialog_hwnd
+                && observation.modal_owned
+        }));
+        let focus_transitions = synthetic_modal_inputs
+            .iter()
+            .filter_map(|observation| observation.focused_state)
+            .collect::<Vec<_>>();
+        assert_eq!(focus_transitions, vec![false, true]);
+        assert!(
+            synthetic_modal_inputs
+                .windows(2)
+                .all(|pair| pair[0].sequence < pair[1].sequence)
+        );
+
+        let fence = probe.end_modal_observation().unwrap();
+        assert_eq!(fence.start_sequence, scope_start);
+        assert!(fence.end_sequence_exclusive > fence.start_sequence);
+        assert!(!fence.overflowed);
+        assert!(probe.pending_records()[0] == pre_modal_tail);
+        assert_eq!(
+            probe.pending_records().len(),
+            1,
+            "nested dialog retrieval must not synthesize canonical capture rows"
+        );
+
+        observer.begin_draining().unwrap();
+        let (active_ids, quarantined_ids) = observer.pointer_snapshot();
+        assert_eq!(active_ids, vec![43]);
+        assert_eq!(quarantined_ids, vec![43, 44]);
+
+        let delayed_and_fresh = [
+            (owner.0, TEST_MODAL_POINTER_UPDATE, 47_usize),
+            (owner.0, TEST_MODAL_POINTER_UP, 47),
+            (owner.0, TEST_MODAL_POINTER_DOWN, 47),
+            (owner.0, TEST_MODAL_POINTER_UPDATE, 47),
+            (owner.0, TEST_MODAL_POINTER_UP, 47),
+            (owner.0, TEST_MODAL_POINTER_DOWN, 46),
+            (owner.0, TEST_MODAL_POINTER_CAPTURE_CHANGED, 46),
+            (non_owner.0, TEST_MODAL_POINTER_UPDATE, 46),
+            (non_owner.0, TEST_MODAL_POINTER_UP, 46),
+            (non_owner.0, TEST_MODAL_POINTER_DOWN, 45_usize),
+            (non_owner.0, TEST_MODAL_POINTER_UP, 45),
+            (owner.0, TEST_MODAL_POINTER_UP, 43),
+            (owner.0, TEST_MODAL_POINTER_DOWN, 43),
+            (owner.0, TEST_MODAL_POINTER_UPDATE, 43),
+            (owner.0, TEST_MODAL_POINTER_UP, 43),
+            (owner.0, TEST_MODAL_DRAIN_DONE, 0),
+        ];
+        // SAFETY: Both test HWNDs are live on this UI thread; these fixed
+        // WM_APP surrogates are posted and observed without real pointer input.
+        for (target, message, pointer_id) in delayed_and_fresh {
+            assert_ne!(unsafe { PostMessageW(target, message, pointer_id, 0) }, 0);
+        }
+        let mut post_modal = Vec::new();
+        let mut post_modal_sequences = Vec::new();
+        loop {
+            // SAFETY: MSG is a plain Win32 record with a valid all-zero initial
+            // state for GetMessageW to populate.
+            let mut message: MSG = unsafe { std::mem::zeroed() };
+            // SAFETY: GetMessageW reads this current UI thread's queue and writes
+            // only to the valid MSG above.
+            let result = unsafe { GetMessageW(&mut message, 0, 0, 0) };
+            assert_ne!(result, 0, "nested modal queue ended unexpectedly");
+            if message.message == TEST_MODAL_DRAIN_DONE {
+                break;
+            }
+            if let Some(pointer_event) = test_modal_pointer_event(message.message) {
+                let modal_owned = observer.record_is_modal_owned(&message);
+                let production_hook_ownership =
+                    modal_record_metadata_is_owned(Some(hook_message_metadata(&message)));
+                assert_eq!(production_hook_ownership, modal_owned);
+                let observation = observer.last_observation().unwrap();
+                assert_eq!(observation.message_id_raw, message.message);
+                assert_eq!(observation.hwnd_raw_session_scoped, message.hwnd);
+                assert_eq!(observation.modal_owned, modal_owned);
+                assert_eq!(observation.thread_id, owner_thread_id);
+                assert_eq!(observation.hwnd_raw_session_scoped, message.hwnd);
+                assert_eq!(
+                    observation.pointer_kind,
+                    match pointer_event {
+                        ModalPointerEvent::Down => Some(PointerMessageKind::Down),
+                        ModalPointerEvent::Update => Some(PointerMessageKind::Update),
+                        ModalPointerEvent::Up => Some(PointerMessageKind::Up),
+                        ModalPointerEvent::CaptureChanged => None,
+                    }
+                );
+                assert_eq!(
+                    observation.pointer_capture_changed,
+                    pointer_event == ModalPointerEvent::CaptureChanged
+                );
+                post_modal_sequences.push(observation.sequence);
+                post_modal.push((
+                    message.hwnd,
+                    message.message,
+                    (message.wParam & 0xffff) as u32,
+                    modal_owned,
+                ));
+            }
+            // SAFETY: This MSG was just removed from this thread's queue by
+            // GetMessageW and remains valid for translation and dispatch.
+            unsafe {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        assert_eq!(
+            post_modal,
+            vec![
+                (owner.0, TEST_MODAL_POINTER_UPDATE, 47, true),
+                (owner.0, TEST_MODAL_POINTER_UP, 47, true),
+                (owner.0, TEST_MODAL_POINTER_DOWN, 47, false),
+                (owner.0, TEST_MODAL_POINTER_UPDATE, 47, false),
+                (owner.0, TEST_MODAL_POINTER_UP, 47, false),
+                (owner.0, TEST_MODAL_POINTER_DOWN, 46, false),
+                (owner.0, TEST_MODAL_POINTER_CAPTURE_CHANGED, 46, false),
+                (non_owner.0, TEST_MODAL_POINTER_UPDATE, 46, true),
+                (non_owner.0, TEST_MODAL_POINTER_UP, 46, true),
+                (non_owner.0, TEST_MODAL_POINTER_DOWN, 45, true),
+                (non_owner.0, TEST_MODAL_POINTER_UP, 45, true),
+                (owner.0, TEST_MODAL_POINTER_UP, 43, true),
+                (owner.0, TEST_MODAL_POINTER_DOWN, 43, false),
+                (owner.0, TEST_MODAL_POINTER_UPDATE, 43, false),
+                (owner.0, TEST_MODAL_POINTER_UP, 43, false),
+            ]
+        );
+        assert!(observer.pointer_snapshot().1.contains(&45));
+        assert!(observer.pointer_snapshot().1.contains(&46));
+        assert!(observer.pointer_snapshot().0.is_empty());
+        assert!(
+            post_modal_sequences
+                .windows(2)
+                .all(|pair| pair[0] < pair[1])
+        );
+        assert_eq!(
+            probe.pending_records().len(),
+            1,
+            "the observer test must not fabricate pen-history rows from WM_APP surrogates"
+        );
+        assert_eq!(probe.pending_records()[0], pre_modal_tail);
+        let delayed_focus_callbacks = observer.pending_focus_callbacks_for_test();
+        assert!(delayed_focus_callbacks.contains(&false));
+        assert!(delayed_focus_callbacks.contains(&true));
+        for focused in delayed_focus_callbacks {
+            assert!(observer.consume_focus_callback(focused).unwrap());
+        }
+        assert!(observer.poll_queue_barrier());
+        drop(observer);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "guarded hosted Windows native modal preflight queue-retention fixture"]
+    fn hosted_modal_preflight_refuses_without_removing_pre_scope_input() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PM_NOREMOVE, PeekMessageW};
+        crate::require_native_ui_test_opt_in();
+
+        let owner = create_modal_observer_test_window();
+        let probe = ProbeState::default();
+        let mut observer =
+            ModalNativeObserver::start_for_test(owner.0, &[], probe.observation_sequence_handle())
+                .unwrap();
+        // SAFETY: This queues a fixed synthetic WM_APP message to the live
+        // owner window on the current test thread.
+        assert_ne!(
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    owner.0,
+                    TEST_MODAL_POINTER_DOWN,
+                    51,
+                    0,
+                )
+            },
+            0
+        );
+        assert!(!observer.preflight_queue_is_clear());
+
+        // SAFETY: MSG is a plain Win32 record with a valid all-zero initial
+        // state for PeekMessageW to populate.
+        let mut pending: MSG = unsafe { std::mem::zeroed() };
+        assert_ne!(
+            // SAFETY: The filter uses a fixed test WM_APP value; PM_NOREMOVE
+            // leaves the pre-scope message queued for later handling.
+            unsafe {
+                PeekMessageW(
+                    &mut pending,
+                    owner.0,
+                    TEST_MODAL_POINTER_DOWN,
+                    TEST_MODAL_POINTER_DOWN,
+                    PM_NOREMOVE,
+                )
+            },
+            0,
+            "a refused modal open must leave the queued pre-scope input in place"
+        );
+        assert_eq!(pending.hwnd, owner.0);
+        assert_eq!(pending.message, TEST_MODAL_POINTER_DOWN);
+        drop(observer);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "guarded hosted Windows modal queue-barrier liveness fixture"]
+    fn hosted_barrier_poll_rechecks_after_status_change_without_candidate_callback() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetMessageW, GetQueueStatus, PM_NOREMOVE, PeekMessageW, PostMessageW, QS_POSTMESSAGE,
+        };
+        crate::require_native_ui_test_opt_in();
+
+        let owner = create_modal_observer_test_window();
+        let probe = ProbeState::default();
+        let mut observer =
+            ModalNativeObserver::start_for_test(owner.0, &[], probe.observation_sequence_handle())
+                .unwrap();
+        observer.begin_draining().unwrap();
+        // SAFETY: The test HWND is live on this thread; this fixed WM_APP
+        // surrogate is queued behind the barrier to keep the first poll busy.
+        assert_ne!(
+            unsafe { PostMessageW(owner.0, TEST_MODAL_FOCUS_LOST, 0, 0) },
+            0
+        );
+        // SAFETY: GetQueueStatus reads this test thread's queue. The value is
+        // sampled before any GetMessage/PeekMessage call can clear its bits.
+        let initially_busy = unsafe { GetQueueStatus(QS_POSTMESSAGE) };
+        assert_ne!(
+            initially_busy & (QS_POSTMESSAGE | (QS_POSTMESSAGE << 16)),
+            0
+        );
+
+        // SAFETY: MSG is a plain Win32 record with a valid all-zero initial
+        // state for GetMessageW to populate.
+        let mut message: MSG = unsafe { std::mem::zeroed() };
+        // SAFETY: GetMessageW reads this test thread's queue and writes to MSG.
+        let result = unsafe { GetMessageW(&mut message, 0, 0, 0) };
+        assert!(result > 0);
+        assert_eq!(message.message, MODAL_QUEUE_BARRIER_MESSAGE);
+        // SAFETY: This exact-range PM_NOREMOVE probe leaves the test message in
+        // the queue and does not depend on GetQueueStatus change-bit history.
+        assert_ne!(
+            unsafe {
+                PeekMessageW(
+                    &mut message,
+                    owner.0,
+                    TEST_MODAL_FOCUS_LOST,
+                    TEST_MODAL_FOCUS_LOST,
+                    PM_NOREMOVE,
+                )
+            },
+            0
+        );
+        assert!(!observer.barrier_candidate_for_test());
+        assert!(!observer.poll_queue_barrier());
+
+        // SAFETY: MSG remains valid for the next queue retrieval.
+        let result = unsafe { GetMessageW(&mut message, 0, 0, 0) };
+        assert!(result > 0);
+        assert_eq!(message.message, TEST_MODAL_FOCUS_LOST);
+        assert!(
+            !observer.barrier_candidate_for_test(),
+            "this retrieval path intentionally leaves candidate promotion to the poll"
+        );
+        // SAFETY: MSG remains a valid writable queue-output record; this exact
+        // range check proves no posted test message remains without removing one.
+        assert_eq!(
+            unsafe {
+                PeekMessageW(
+                    &mut message,
+                    owner.0,
+                    TEST_MODAL_FOCUS_LOST,
+                    TEST_MODAL_FOCUS_LOST,
+                    PM_NOREMOVE,
+                )
+            },
+            0
+        );
+        assert!(observer.poll_queue_barrier());
+        drop(observer);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "guarded hosted Windows modal trace-cap and contact-ownership fixture"]
+    fn hosted_modal_trace_cap_does_not_stop_a_long_owned_contact() {
+        crate::require_native_ui_test_opt_in();
+
+        let owner = create_modal_observer_test_window();
+        let probe = ProbeState::default();
+        let mut observer =
+            ModalNativeObserver::start_for_test(owner.0, &[], probe.observation_sequence_handle())
+                .unwrap();
+        observer.begin_dialog().unwrap();
+        {
+            let mut state = observer.state.borrow_mut();
+            state.observe_pointer_message(
+                owner.0,
+                TEST_MODAL_POINTER_DOWN,
+                61,
+                0,
+                61,
+                ModalPointerEvent::Down,
+            );
+            for _ in 0..=MAX_MODAL_NATIVE_OBSERVATIONS {
+                state.observe_pointer_message(
+                    owner.0,
+                    TEST_MODAL_POINTER_UPDATE,
+                    61,
+                    0,
+                    61,
+                    ModalPointerEvent::Update,
+                );
+                assert!(
+                    state
+                        .last_removed_message
+                        .is_some_and(|(_, _, _, _, modal_owned)| modal_owned)
+                );
+            }
+        }
+
+        assert!(!observer.has_overflowed());
+        assert_eq!(observer.pointer_snapshot(), (vec![61], vec![61]));
+        assert_eq!(
+            observer.observation_trace_status(),
+            (MAX_MODAL_NATIVE_OBSERVATIONS, true, 2)
+        );
+        // SAFETY: MSG is a plain Win32 record and its all-zero state is valid
+        // before the test fills the fields used by the exact matcher.
+        // SAFETY: MSG is a plain Win32 record and its all-zero state is valid
+        // before the test fills the fields used by the exact matcher.
+        let mut last_update: MSG = unsafe { std::mem::zeroed() };
+        last_update.hwnd = owner.0;
+        last_update.message = TEST_MODAL_POINTER_UPDATE;
+        last_update.wParam = 61;
+        assert!(observer.record_is_modal_owned(&last_update));
+        drop(observer);
     }
 }
