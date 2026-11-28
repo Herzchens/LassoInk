@@ -1600,6 +1600,89 @@ mod tests {
 
     static NEXT_TEST_DIRECTORY: AtomicU64 = AtomicU64::new(0);
     static NEXT_PUBLISH_TEST_ID: AtomicU64 = AtomicU64::new(0);
+    const FILE_HTML_PREVIEW_TEXT: &str = concat!(
+        "Tiếng Việt e\u{301}; hostile text: ",
+        "</p><script>window.__LASSOINK_HTML_PREVIEW_SCRIPT_RAN__=true</script>",
+        "<img src=\"https://example.invalid/file-preview.png\" ",
+        "onerror=\"window.__LASSOINK_HTML_PREVIEW_HANDLER_RAN__=true\"> & \"quoted\""
+    );
+    const FILE_HTML_PREVIEW_CSP: &str =
+        "default-src 'none'; img-src 'self'; base-uri 'none'; form-action 'none'";
+
+    #[cfg(windows)]
+    fn require_file_html_preview_output_root() -> (PathBuf, String, String) {
+        for (key, expected) in [
+            ("LASSOINK_RUN_HTML_FILE_PREVIEW", "1"),
+            ("LASSOINK_EXPECTED_REPOSITORY", "Herzchens/LassoInk"),
+            ("GITHUB_REPOSITORY", "Herzchens/LassoInk"),
+            ("LASSOINK_EXPECTED_EVENT", "pull_request"),
+            ("GITHUB_EVENT_NAME", "pull_request"),
+            ("LASSOINK_EXPECTED_HEAD_REPOSITORY", "Herzchens/LassoInk"),
+            ("LASSOINK_EXPECTED_BASE_REF", "main"),
+            ("CI", "true"),
+            ("GITHUB_ACTIONS", "true"),
+            ("RUNNER_ENVIRONMENT", "github-hosted"),
+            ("RUNNER_OS", "Windows"),
+            ("RUNNER_ARCH", "X64"),
+        ] {
+            let actual = std::env::var(key)
+                .unwrap_or_else(|_| panic!("hosted file HTML preview guard missing {key}"));
+            assert_eq!(
+                actual, expected,
+                "hosted file HTML preview guard failed: {key}"
+            );
+        }
+
+        let head_ref = std::env::var("LASSOINK_EXPECTED_HEAD_REF")
+            .expect("guarded hosted job provides its PR head ref");
+        assert!(!head_ref.trim().is_empty(), "PR head ref must not be empty");
+        let actual_head_ref =
+            std::env::var("GITHUB_HEAD_REF").expect("hosted PR head ref is present");
+        assert_eq!(
+            actual_head_ref, head_ref,
+            "GitHub head ref must match the guarded PR ref"
+        );
+
+        let head_sha = std::env::var("LASSOINK_EXPECTED_HEAD_SHA")
+            .expect("guarded hosted job provides its exact PR head SHA");
+        assert_eq!(
+            head_sha.len(),
+            40,
+            "exact PR head SHA must be 40 hex digits"
+        );
+        assert!(
+            head_sha
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+            "exact PR head SHA must be lowercase hexadecimal"
+        );
+
+        let runner_temp = PathBuf::from(
+            std::env::var_os("RUNNER_TEMP").expect("GitHub-hosted runner temp directory"),
+        )
+        .canonicalize()
+        .expect("canonicalize runner temp directory");
+        let output_root = PathBuf::from(
+            std::env::var_os("LASSOINK_HTML_FILE_PREVIEW_OUT")
+                .expect("guarded hosted job provides its synthetic output directory"),
+        );
+        assert!(output_root.is_absolute());
+        assert_eq!(
+            output_root
+                .parent()
+                .expect("synthetic output directory has a parent")
+                .canonicalize()
+                .expect("canonicalize synthetic output parent"),
+            runner_temp,
+            "synthetic preview output must be a direct child of RUNNER_TEMP"
+        );
+        assert!(
+            !output_root.exists(),
+            "synthetic preview output directory must not already exist"
+        );
+        fs::create_dir(&output_root).expect("create synthetic preview output directory");
+        (output_root, head_sha, head_ref)
+    }
 
     #[test]
     fn published_set_cap_is_16_mib_and_counts_the_png_asset_once() {
@@ -1735,16 +1818,29 @@ mod tests {
                 "lassoink-export-fixture-{}-{id}",
                 std::process::id()
             ));
+            let suffix = id.to_string();
+            Self::new_with_identity(provider_text, &suffix, directory)
+        }
+
+        fn file_html_preview_fixture(directory: PathBuf) -> Self {
+            Self::new_with_identity(None, "file-html-preview", directory)
+        }
+
+        fn new_with_identity(
+            provider_text: Option<&str>,
+            suffix: &str,
+            directory: PathBuf,
+        ) -> Self {
             fs::create_dir(&directory).expect("create isolated export journal directory");
-            let journal_id = format!("export-fixture-project-{id}");
-            let session_id = format!("export-fixture-session-{id}");
+            let journal_id = format!("export-fixture-project-{suffix}");
+            let session_id = format!("export-fixture-session-{suffix}");
             let target = StrokeRef {
                 journal_id: journal_id.clone(),
                 session_id: session_id.clone(),
                 source_api: PROVISIONAL_DIRECT_SOURCE_API.to_owned(),
                 device_id: Some("export-fixture-device".to_owned()),
                 pointer_id: Some(1),
-                stroke_id: format!("export-fixture-stroke-{id}"),
+                stroke_id: format!("export-fixture-stroke-{suffix}"),
             };
             let other_target = StrokeRef {
                 journal_id: journal_id.clone(),
@@ -1752,7 +1848,7 @@ mod tests {
                 source_api: target.source_api.clone(),
                 device_id: Some("export-fixture-device-2".to_owned()),
                 pointer_id: Some(2),
-                stroke_id: format!("export-fixture-other-stroke-{id}"),
+                stroke_id: format!("export-fixture-other-stroke-{suffix}"),
             };
             let frame = StrokeViewFrame::default();
             let mut writer = JournalWriter::create(
@@ -1788,12 +1884,12 @@ mod tests {
                 .commit_stroke(other_target.clone(), 7)
                 .expect("commit other fixture stroke");
             let source_state = writer.replay_state().clone();
-            let projection_id = format!("export-fixture-projection-{id}");
+            let projection_id = format!("export-fixture-projection-{suffix}");
             let binding = ProjectionInkBindingV1 {
                 journal_id,
                 logical_revision: source_state.logical_revision,
                 last_sequence: source_state.last_sequence,
-                region_id: format!("export-fixture-region-{id}"),
+                region_id: format!("export-fixture-region-{suffix}"),
                 line_id: Some("export-fixture-line".to_owned()),
                 input_view_id: "input-view-v1-0000000000000001".to_owned(),
                 ink_binding_sha256: "a".repeat(64),
@@ -1974,6 +2070,94 @@ mod tests {
         assert!(html.contains("src=\"assets/selected-region.png\""));
         assert!(html.contains("Export PNG SHA-256"));
         assert!(!html.contains("https://example.invalid\""));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "guarded hosted Windows standalone file URL export preview"]
+    fn guarded_hosted_file_html_preview_fixture_uses_production_exporter_and_publisher() {
+        let (output_root, head_sha, head_ref) = require_file_html_preview_output_root();
+        let mut fixture =
+            ExportJournalFixture::file_html_preview_fixture(output_root.join("fixture-source"));
+        fixture.append_correction(RegionCorrectionActionV1::SetText(
+            FILE_HTML_PREVIEW_TEXT.to_owned(),
+        ));
+        let state = fixture.state();
+        let formats = ExportFormats {
+            markdown: false,
+            html: true,
+            docx: false,
+            pdf: false,
+        };
+        let bundle = build_selected_region_bundle_with_formats(
+            &state,
+            &fixture.projection_id,
+            &fixture.binding,
+            std::slice::from_ref(&fixture.target),
+            formats,
+            &AtomicBool::new(false),
+        )
+        .expect("build fixed MODEL-FREE synthetic production HTML export");
+        assert_eq!(bundle.region.transcript_origin, TranscriptOriginV1::SetText);
+        assert!(bundle.markdown.is_none());
+        assert!(bundle.html.is_some());
+        assert!(bundle.docx.is_none());
+        assert!(bundle.pdf.is_none());
+
+        let html =
+            String::from_utf8(bundle.html.as_ref().unwrap().clone()).expect("HTML export is UTF-8");
+        assert!(html.contains(FILE_HTML_PREVIEW_CSP));
+        assert!(html.contains("Tiếng Việt"));
+        assert!(html.contains("&lt;/p&gt;&lt;script&gt;"));
+        assert!(!html.contains("<script>window.__LASSOINK_HTML_PREVIEW_SCRIPT_RAN__"));
+        assert!(html.len() <= MAX_EXPORT_DOCUMENT_BYTES);
+
+        let published = output_root.join("published");
+        publish_export_bundle(&published, &bundle, 1, &AtomicBool::new(false))
+            .expect("publish production HTML and exact selected PNG");
+        let html_path = published.join(HTML_FILE_NAME);
+        let png_path = published.join(INK_ASSET_FILE_NAME);
+        let published_html = fs::read(&html_path).unwrap();
+        assert_eq!(
+            published_html.as_slice(),
+            bundle.html.as_ref().unwrap().as_slice()
+        );
+        let published_png = fs::read(&png_path).unwrap();
+        assert_eq!(published_png.as_slice(), bundle.selected_ink_png.as_slice());
+        assert!(published_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(published_png.len() <= MAX_CANONICAL_RASTER_PNG_BYTES);
+        assert!(published_png.len() >= 24);
+        assert_eq!(&published_png[12..16], b"IHDR");
+        let png_width = u32::from_be_bytes(published_png[16..20].try_into().unwrap());
+        let png_height = u32::from_be_bytes(published_png[20..24].try_into().unwrap());
+        assert_eq!(png_width, bundle.region.provenance.raster.output_width_px);
+        assert_eq!(png_height, bundle.region.provenance.raster.output_height_px);
+        let png_digest: [u8; 32] = Sha256::digest(&published_png).into();
+        let png_sha256 = hex_sha256(&png_digest).expect("hash the published synthetic PNG");
+        assert_eq!(png_sha256, bundle.region.provenance.raster.png_bytes_sha256);
+
+        let manifest = serde_json::json!({
+            "head_sha": head_sha.clone(),
+            "head_ref": head_ref.clone(),
+            "html_path": html_path.to_string_lossy().into_owned(),
+            "png_path": png_path.to_string_lossy().into_owned(),
+            "expected_text": FILE_HTML_PREVIEW_TEXT,
+            "expected_csp": FILE_HTML_PREVIEW_CSP,
+            "png_sha256": png_sha256.clone(),
+            "png_width": png_width,
+            "png_height": png_height,
+            "viewport_width": 1280,
+            "viewport_height": 1024,
+        });
+        fs::write(
+            output_root.join("proof.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .expect("write synthetic browser preview manifest under RUNNER_TEMP");
+        println!("FILE_HTML_PREVIEW_HEAD_SHA={head_sha}");
+        println!("FILE_HTML_PREVIEW_HEAD_REF={head_ref}");
+        println!("FILE_HTML_PREVIEW_PNG_SHA256={png_sha256}");
+        println!("FILE_HTML_PREVIEW_PNG_DIMENSIONS={png_width}x{png_height}");
     }
 
     #[test]

@@ -88,7 +88,7 @@ jobs:
         run: |
           $env:RUSTUP_TOOLCHAIN = "1.100.0"
           $env:RUSTC = "rustc"
-          cargo +1.100.0 test --locked --workspace -- --include-ignored --test-threads=1 --skip senocr_full_precision_raster_worker_integrates_with_m4_parent --skip senocr_f4_convert_human_correction_export_e2e --skip fixed_synthetic_project_capacity_hosted_windows
+          cargo +1.100.0 test --locked --workspace -- --include-ignored --test-threads=1 --skip senocr_full_precision_raster_worker_integrates_with_m4_parent --skip senocr_f4_convert_human_correction_export_e2e --skip fixed_synthetic_project_capacity_hosted_windows --skip guarded_hosted_file_html_preview_fixture_uses_production_exporter_and_publisher
 
   raster-reference-protocol:
     name: Test stdlib Raster worker protocol helpers
@@ -761,3 +761,120 @@ jobs:
           $proofPath = [System.IO.Path]::GetFullPath((Join-Path $runnerTemp 'lassoink-project-capacity-proof.json'))
           if ([System.IO.Path]::GetDirectoryName($proofPath) -cne $runnerTemp) { throw 'Proof cleanup escaped RUNNER_TEMP.' }
           if (Test-Path -LiteralPath $proofPath -PathType Leaf) { Remove-Item -LiteralPath $proofPath -Force }
+
+  html-file-preview:
+    name: Verify production HTML file URL preview in Edge
+    if: >-
+      github.repository == 'Herzchens/LassoInk' &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.head.ref != ''
+    needs: verify
+    runs-on: windows-2025
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Guard exact same-repository hosted Windows PR before checkout or browser access
+        shell: pwsh
+        env:
+          EXPECTED_REPOSITORY: ${{ github.repository }}
+          EXPECTED_EVENT: ${{ github.event_name }}
+          EXPECTED_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name || '' }}
+          EXPECTED_BASE_REF: ${{ github.event.pull_request.base.ref || '' }}
+          EXPECTED_HEAD_REF: ${{ github.event.pull_request.head.ref || '' }}
+          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+        run: |
+          if ($env:EXPECTED_REPOSITORY -cne 'Herzchens/LassoInk') { throw 'Official repository guard failed.' }
+          if ($env:EXPECTED_EVENT -cne 'pull_request') { throw 'Pull request event is required.' }
+          if ($env:EXPECTED_HEAD_REPOSITORY -cne 'Herzchens/LassoInk') { throw 'Same-repository PR head is required.' }
+          if ($env:EXPECTED_BASE_REF -cne 'main') { throw 'The PR base must be main.' }
+          if ([string]::IsNullOrWhiteSpace($env:EXPECTED_HEAD_REF)) { throw 'The PR head ref must be present.' }
+          if ($env:GITHUB_HEAD_REF -cne $env:EXPECTED_HEAD_REF) { throw 'GitHub head ref differs from the guarded branch.' }
+          if ($env:EXPECTED_HEAD_SHA -notmatch '^[0-9a-f]{40}$') { throw 'Exact PR head SHA is invalid.' }
+          if ($env:CI -cne 'true' -or $env:GITHUB_ACTIONS -cne 'true') { throw 'GitHub Actions guard failed.' }
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') { throw 'Hosted Windows x64 is required.' }
+          $runnerTemp = [System.IO.Path]::GetFullPath($env:RUNNER_TEMP)
+          $outputRoot = [System.IO.Path]::GetFullPath((Join-Path $runnerTemp 'lassoink-html-file-preview'))
+          if ([System.IO.Path]::GetDirectoryName($outputRoot) -cne $runnerTemp) { throw 'Preview output must stay directly under RUNNER_TEMP.' }
+          if (Test-Path -LiteralPath $outputRoot) { throw 'Preview output root already exists.' }
+          $lines = @(
+            "LASSOINK_EXPECTED_REPOSITORY=$($env:EXPECTED_REPOSITORY)",
+            "LASSOINK_EXPECTED_EVENT=$($env:EXPECTED_EVENT)",
+            "LASSOINK_EXPECTED_HEAD_REPOSITORY=$($env:EXPECTED_HEAD_REPOSITORY)",
+            "LASSOINK_EXPECTED_BASE_REF=$($env:EXPECTED_BASE_REF)",
+            "LASSOINK_EXPECTED_HEAD_REF=$($env:EXPECTED_HEAD_REF)",
+            "LASSOINK_EXPECTED_HEAD_SHA=$($env:EXPECTED_HEAD_SHA)",
+            'LASSOINK_RUN_HTML_FILE_PREVIEW=1',
+            "LASSOINK_HTML_FILE_PREVIEW_OUT=$outputRoot"
+          )
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, (($lines -join [System.Environment]::NewLine) + [System.Environment]::NewLine), [System.Text.UTF8Encoding]::new($false))
+
+      - name: Check out exact PR head without persisted credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Herzchens/LassoInk
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Verify exact checkout and lockfile
+        shell: pwsh
+        env:
+          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          $actual = (git rev-parse HEAD).Trim()
+          if ($actual -cne $env:EXPECTED_HEAD_SHA) { throw 'Checked-out commit does not match the exact PR head.' }
+          if (-not (Test-Path -LiteralPath 'Cargo.lock' -PathType Leaf)) { throw 'The checked-in Cargo.lock is required.' }
+
+      - name: Inspect preinstalled Edge and Node WebSocket runtime
+        shell: pwsh
+        run: |
+          $edgeCandidates = @()
+          $programFilesX86 = [System.Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+          if ($programFilesX86) { $edgeCandidates += (Join-Path $programFilesX86 'Microsoft\Edge\Application\msedge.exe') }
+          if ($env:ProgramFiles) { $edgeCandidates += (Join-Path $env:ProgramFiles 'Microsoft\Edge\Application\msedge.exe') }
+          $edge = $edgeCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+          if (-not $edge) { throw 'Preinstalled Microsoft Edge Stable was not found.' }
+          $node = (Get-Command node.exe -ErrorAction Stop).Source
+          $nodeVersion = (& $node --version).Trim()
+          if ($LASTEXITCODE -ne 0) { throw 'Preinstalled Node could not report its runtime version.' }
+          $webSocketType = (& $node -e 'console.log(typeof WebSocket)').Trim()
+          if ($LASTEXITCODE -ne 0 -or $webSocketType -cne 'function') { throw 'Preinstalled Node does not provide builtin WebSocket support.' }
+          $edgeVersion = (Get-Item -LiteralPath $edge).VersionInfo.ProductVersion
+          Write-Output "Hosted Edge executable version: $edgeVersion"
+          Write-Output "Hosted Node version: $nodeVersion; builtin WebSocket: $webSocketType"
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "LASSOINK_EDGE_EXE=$edge$([System.Environment]::NewLine)LASSOINK_NODE_EXE=$node$([System.Environment]::NewLine)", [System.Text.UTF8Encoding]::new($false))
+
+      - name: Install pinned Rust 1.100.0 MSVC toolchain
+        shell: pwsh
+        run: rustup toolchain install 1.100.0 --profile minimal --component clippy --component rustfmt --target x86_64-pc-windows-msvc
+
+      - name: Emit and publish the fixed synthetic HTML and PNG bundle
+        shell: pwsh
+        run: |
+          cargo +1.100.0 test --locked --workspace guarded_hosted_file_html_preview_fixture_uses_production_exporter_and_publisher -- --ignored --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'Production file HTML preview fixture export failed.' }
+
+      - name: Open the published index.html with Edge file URL and verify rendering
+        shell: pwsh
+        run: |
+          & $env:LASSOINK_NODE_EXE tests/fixtures/verify_html_file_preview.cjs
+          if ($LASTEXITCODE -ne 0) { throw 'Standalone Edge file URL preview proof failed.' }
+
+      - name: Upload the fixed synthetic browser screenshot only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: html-file-preview-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}\lassoink-html-file-preview\safe-synthetic-fixture.png
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Remove the synthetic fixture and isolated Edge profile
+        if: always()
+        shell: pwsh
+        run: |
+          $runnerTemp = [System.IO.Path]::GetFullPath($env:RUNNER_TEMP)
+          $outputRoot = [System.IO.Path]::GetFullPath((Join-Path $runnerTemp 'lassoink-html-file-preview'))
+          if ([System.IO.Path]::GetDirectoryName($outputRoot) -cne $runnerTemp) { throw 'Preview cleanup escaped RUNNER_TEMP.' }
+          if (Test-Path -LiteralPath $outputRoot) { Remove-Item -LiteralPath $outputRoot -Recurse -Force }
