@@ -25,12 +25,12 @@ pub(crate) const JOURNAL_SCHEMA_VERSION: u32 = 4;
 const LEGACY_JOURNAL_SCHEMA_VERSION: u32 = 1;
 const PREVIOUS_JOURNAL_SCHEMA_VERSION: u32 = 2;
 const THIRD_JOURNAL_SCHEMA_VERSION: u32 = 3;
-const MAX_JOURNAL_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_JOURNAL_LINE_BYTES: usize = 64 * 1024;
-const MAX_JOURNAL_RECORDS: usize = 131_072;
+pub(crate) const MAX_JOURNAL_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_JOURNAL_LINE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_JOURNAL_RECORDS: usize = 131_072;
 const MAX_SNAPSHOT_STATE_ENTRIES: usize = MAX_JOURNAL_RECORDS * 2 + 1;
 pub(crate) const MAX_JOURNAL_TEXT_BYTES: usize = 4096;
-const MAX_RAW_PAYLOAD_BYTES: usize = 8192;
+pub(crate) const MAX_RAW_PAYLOAD_BYTES: usize = 8192;
 const MAX_METADATA_TEXT_BYTES: usize = 4096;
 const MAX_RECOGNITION_PROJECTIONS: usize = 16_384;
 pub(crate) const MAX_REGION_CORRECTIONS: usize = 16_384;
@@ -919,9 +919,23 @@ pub(crate) enum JournalErrorKind {
     Poisoned,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum JournalStorageLimit {
+    RecordCount,
+    LineBytes,
+    FileBytes,
+}
+
+impl JournalStorageLimit {
+    pub(crate) fn is_global_capacity(self) -> bool {
+        matches!(self, Self::RecordCount | Self::FileBytes)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct JournalError {
     pub kind: JournalErrorKind,
+    pub storage_limit: Option<JournalStorageLimit>,
     message: String,
 }
 
@@ -929,6 +943,7 @@ impl JournalError {
     fn invalid(message: impl Into<String>) -> Self {
         Self {
             kind: JournalErrorKind::InvalidData,
+            storage_limit: None,
             message: message.into(),
         }
     }
@@ -936,6 +951,15 @@ impl JournalError {
     fn limit(message: impl Into<String>) -> Self {
         Self {
             kind: JournalErrorKind::LimitReached,
+            storage_limit: None,
+            message: message.into(),
+        }
+    }
+
+    fn storage_limit(limit: JournalStorageLimit, message: impl Into<String>) -> Self {
+        Self {
+            kind: JournalErrorKind::LimitReached,
+            storage_limit: Some(limit),
             message: message.into(),
         }
     }
@@ -943,6 +967,7 @@ impl JournalError {
     fn allocation(message: impl Display) -> Self {
         Self {
             kind: JournalErrorKind::AllocationFailed,
+            storage_limit: None,
             message: message.to_string(),
         }
     }
@@ -950,6 +975,7 @@ impl JournalError {
     fn io(error: impl Display) -> Self {
         Self {
             kind: JournalErrorKind::Io,
+            storage_limit: None,
             message: error.to_string(),
         }
     }
@@ -957,6 +983,7 @@ impl JournalError {
     fn poisoned() -> Self {
         Self {
             kind: JournalErrorKind::Poisoned,
+            storage_limit: None,
             message:
                 "journal writer is poisoned; discard derived in-memory state and reopen the file"
                     .to_owned(),
@@ -966,6 +993,7 @@ impl JournalError {
     fn writer_lease_busy() -> Self {
         Self {
             kind: JournalErrorKind::WriterLeaseBusy,
+            storage_limit: None,
             message: "another writer holds the journal's exclusive file lease".to_owned(),
         }
     }
@@ -2890,6 +2918,58 @@ impl JournalWriter {
         file.sync_all().map_err(JournalError::io)
     }
 
+    #[cfg(test)]
+    pub(crate) fn file_sha256_for_capacity_proof(&mut self) -> Result<String, JournalError> {
+        self.flush()?;
+        let position = self.file.stream_position().map_err(JournalError::io)?;
+        let result = (|| {
+            self.file
+                .seek(SeekFrom::Start(0))
+                .map_err(JournalError::io)?;
+            let mut hash = Sha256::new();
+            let mut buffer = [0u8; 64 * 1024];
+            loop {
+                let count = self.file.read(&mut buffer).map_err(JournalError::io)?;
+                if count == 0 {
+                    break;
+                }
+                hash.update(&buffer[..count]);
+            }
+            let digest: [u8; 32] = hash.finalize().into();
+            Ok(encode_lower_sha256(&digest))
+        })();
+        self.file
+            .seek(SeekFrom::Start(position))
+            .map_err(JournalError::io)?;
+        result
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_journal_for_capacity_proof(
+        &mut self,
+    ) -> Result<JournalReadResult, JournalError> {
+        self.flush()?;
+        let position = self.file.stream_position().map_err(JournalError::io)?;
+        let result = (|| {
+            self.file
+                .seek(SeekFrom::Start(0))
+                .map_err(JournalError::io)?;
+            parse_journal(&mut self.file)
+        })();
+        self.file
+            .seek(SeekFrom::Start(position))
+            .map_err(JournalError::io)?;
+        result
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_with_snapshot_for_capacity_proof(
+        &mut self,
+        snapshot_path: &Path,
+    ) -> Result<SnapshotReplayResult, JournalError> {
+        load_snapshot_from_read_result(self.read_journal_for_capacity_proof()?, snapshot_path)
+    }
+
     fn append_event(&mut self, event: JournalEvent) -> Result<u64, JournalError> {
         self.append_event_record(event)
             .map(|record| record.sequence)
@@ -2903,7 +2983,10 @@ impl JournalWriter {
             return Err(JournalError::poisoned());
         }
         if self.state.last_sequence as usize >= MAX_JOURNAL_RECORDS {
-            return Err(JournalError::limit("journal record cap reached"));
+            return Err(JournalError::storage_limit(
+                JournalStorageLimit::RecordCount,
+                "journal record cap reached",
+            ));
         }
         let sequence = self
             .state
@@ -2921,11 +3004,11 @@ impl JournalWriter {
         };
         validate_record_before_encoding(&self.header, &record)?;
         let line = encode_row(&encode_record_fields(&record, JOURNAL_SCHEMA_VERSION)?)?;
-        if line.len() > MAX_JOURNAL_LINE_BYTES {
-            return Err(JournalError::limit("journal record exceeds line cap"));
-        }
         if self.bytes_written.saturating_add(line.len() as u64) > MAX_JOURNAL_BYTES {
-            return Err(JournalError::limit("journal byte cap reached"));
+            return Err(JournalError::storage_limit(
+                JournalStorageLimit::FileBytes,
+                "journal byte cap reached",
+            ));
         }
         self.state.prepare_record(&self.header, &record)?;
 
@@ -3260,6 +3343,13 @@ pub(crate) fn load_with_snapshot(
     snapshot_path: &Path,
 ) -> Result<SnapshotReplayResult, JournalError> {
     let journal = read_journal(journal_path)?;
+    load_snapshot_from_read_result(journal, snapshot_path)
+}
+
+fn load_snapshot_from_read_result(
+    journal: JournalReadResult,
+    snapshot_path: &Path,
+) -> Result<SnapshotReplayResult, JournalError> {
     let full_state = journal.state.clone();
     let snapshot_file = match File::open(snapshot_path) {
         Ok(file) => file,
@@ -5427,6 +5517,13 @@ fn encode_record_fields(record: &JournalRecord, version: u32) -> Result<Vec<Stri
     Ok(fields)
 }
 
+#[cfg(test)]
+pub(crate) fn encode_record_for_capacity_proof(
+    record: &JournalRecord,
+) -> Result<Vec<u8>, JournalError> {
+    encode_row(&encode_record_fields(record, JOURNAL_SCHEMA_VERSION)?)
+}
+
 fn encode_edit_action_fields(
     sequence: u64,
     revision_id: u64,
@@ -6277,7 +6374,8 @@ fn encode_row(fields: &[String]) -> Result<Vec<u8>, JournalError> {
     }
     row.push(b'\n');
     if row.len() > MAX_JOURNAL_LINE_BYTES {
-        return Err(JournalError::limit(
+        return Err(JournalError::storage_limit(
+            JournalStorageLimit::LineBytes,
             "journal line exceeds bounded line capacity",
         ));
     }
@@ -6645,7 +6743,21 @@ mod tests {
         require_env("GITHUB_REPOSITORY", "Herzchens/LassoInk");
         require_env("GITHUB_EVENT_NAME", "pull_request");
         require_env("GITHUB_BASE_REF", "main");
-        require_env("GITHUB_HEAD_REF", "feat/project-workflow");
+        let expected_head_ref =
+            std::env::var("LASSOINK_EXPECTED_HEAD_REF").expect("explicit PR head ref is required");
+        assert!(!expected_head_ref.trim().is_empty());
+        require_env("GITHUB_HEAD_REF", &expected_head_ref);
+        let expected_head_sha =
+            std::env::var("LASSOINK_EXPECTED_HEAD_SHA").expect("exact PR head SHA is required");
+        let actual_head_sha = std::env::var("LASSOINK_ACTUAL_HEAD_SHA")
+            .expect("verified checkout head SHA is required");
+        assert_eq!(expected_head_sha, actual_head_sha);
+        assert_eq!(expected_head_sha.len(), 40);
+        assert!(
+            expected_head_sha
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        );
         require_env("LASSOINK_CAPACITY_HEAD_REPOSITORY", "Herzchens/LassoInk");
         require_env("RUNNER_ENVIRONMENT", "github-hosted");
         require_env("RUNNER_OS", "Windows");
@@ -6665,10 +6777,11 @@ mod tests {
                 .expect("explicit synthetic capacity proof output is required"),
         );
         assert!(proof.is_absolute());
-        assert_eq!(
+        assert!(matches!(
             proof.file_name().and_then(|name| name.to_str()),
             Some("lassoink-project-capacity-proof.json")
-        );
+                | Some("lassoink-project-capacity-sanity.json")
+        ));
         let proof_parent = proof.parent().expect("proof output needs a parent");
         assert_eq!(
             fs::canonicalize(proof_parent).expect("proof parent must exist"),
@@ -6732,8 +6845,64 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "fixed synthetic record/payload growth proof; run only on the guarded hosted Windows job"]
-    fn fixed_synthetic_project_capacity_hosted_windows() {
+    fn journal_line_cap_rejects_oversized_valid_edit_without_mutating_prefix() {
+        let path = temp_path("line-cap-boundary");
+        let mut writer = JournalWriter::create(path.clone(), header("line-cap-boundary")).unwrap();
+        let mut targets = Vec::new();
+        for index in 0_u32..17 {
+            let stroke_id = format!(
+                "line-cap-{index:02}-{}",
+                "x".repeat(MAX_JOURNAL_TEXT_BYTES - 12)
+            );
+            assert_eq!(stroke_id.len(), MAX_JOURNAL_TEXT_BYTES);
+            let app_arrival_base = 10 + u128::from(index) * 3;
+            let first = sample(
+                "direct-wm-pointer",
+                &stroke_id,
+                u64::from(index + 1),
+                app_arrival_base + 1,
+                Some(100 + u64::from(index)),
+                true,
+                i64::from(index),
+            );
+            let target = first.stroke_ref(&writer.header.journal_id).unwrap();
+            writer
+                .start_stroke_record(target.clone(), StrokeViewFrame::default(), app_arrival_base)
+                .unwrap();
+            writer.append_sample_record(first).unwrap();
+            writer
+                .commit_stroke_record(target.clone(), app_arrival_base + 2)
+                .unwrap();
+            targets.push(target);
+        }
+        let before_state = writer.replay_state().clone();
+        let before_sequence = before_state.last_sequence;
+        drop(writer);
+        let before = fs::read(&path).unwrap();
+        let mut writer = JournalWriter::open_append(path.clone()).unwrap();
+        assert_eq!(writer.replay_state(), &before_state);
+        assert_eq!(writer.bytes_written, before.len() as u64);
+        let error = writer
+            .apply_edit_action_record(
+                1_000,
+                EditCommand::StrokeVisibility {
+                    targets,
+                    visible: false,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.storage_limit, Some(JournalStorageLimit::LineBytes));
+        assert_eq!(writer.replay_state(), &before_state);
+        assert_eq!(writer.replay_state().last_sequence, before_sequence);
+        assert!(!writer.is_poisoned());
+        drop(writer);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    #[ignore = "small synthetic payload-mix/rejection sanity check; not practical capacity evidence"]
+    fn fixed_synthetic_project_capacity_sanity_hosted_windows() {
         let (fixture_directory, proof_path) = project_capacity_fixture_directory();
         let _cleanup = RunnerTempFixture(fixture_directory.clone());
         let journal_path = fixture_directory.join("synthetic-capacity.inkj");

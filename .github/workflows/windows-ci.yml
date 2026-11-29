@@ -88,7 +88,7 @@ jobs:
         run: |
           $env:RUSTUP_TOOLCHAIN = "1.100.0"
           $env:RUSTC = "rustc"
-          cargo +1.100.0 test --locked --workspace -- --include-ignored --test-threads=1 --skip senocr_full_precision_raster_worker_integrates_with_m4_parent --skip senocr_f4_convert_human_correction_export_e2e --skip fixed_synthetic_project_capacity_hosted_windows --skip guarded_hosted_file_html_preview_fixture_uses_production_exporter_and_publisher
+          cargo +1.100.0 test --locked --workspace -- --include-ignored --test-threads=1 --skip senocr_full_precision_raster_worker_integrates_with_m4_parent --skip senocr_f4_convert_human_correction_export_e2e --skip fixed_synthetic_project_capacity_sanity_hosted_windows --skip practical_direct_project_capacity_hosted_windows --skip guarded_hosted_file_html_preview_fixture_uses_production_exporter_and_publisher
 
   raster-reference-protocol:
     name: Test stdlib Raster worker protocol helpers
@@ -135,6 +135,7 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       (github.event.pull_request.head.ref == 'feat/document-exports' ||
        github.event.pull_request.head.ref == 'feat/project-workflow' ||
+       github.event.pull_request.head.ref == 'fix/project-capacity-recovery' ||
        github.event.pull_request.head.ref == 'feat/benchmark-fidelity' ||
        github.event.pull_request.head.ref == 'feat/benchmark-observability' ||
        github.event.pull_request.head.ref == 'feat/benchmark-resources' ||
@@ -169,7 +170,7 @@ jobs:
           if ($env:LASSOINK_RUN_SENOCR_CPU_COMPAT -cne '1') { throw 'Explicit opt-in is required.' }
           if ($env:LASSOINK_RUN_SENOCR_M4_E2E -cne '1') { throw 'Explicit M4 worker E2E opt-in is required.' }
           if ($env:EXPECTED_HEAD_SHA -notmatch '^[0-9a-f]{40}$') { throw 'Exact head SHA is invalid.' }
-          $allowedHeadRefs = @('feat/document-exports', 'feat/project-workflow', 'feat/benchmark-fidelity', 'feat/benchmark-observability', 'feat/benchmark-resources', 'feat/experimental-convert')
+          $allowedHeadRefs = @('feat/document-exports', 'feat/project-workflow', 'fix/project-capacity-recovery', 'feat/benchmark-fidelity', 'feat/benchmark-observability', 'feat/benchmark-resources', 'feat/experimental-convert')
           if ($env:EXPECTED_HEAD_REPOSITORY -cne 'Herzchens/LassoInk' -or $env:EXPECTED_HEAD_REF -cnotin $allowedHeadRefs -or $env:GITHUB_HEAD_REF -cne $env:EXPECTED_HEAD_REF) { throw 'Pull request source guard failed.' }
 
       - name: Check out exact PR head or pushed commit
@@ -321,7 +322,7 @@ jobs:
           LASSOINK_SENOCR_ASSET_ROOT: '${{ runner.temp }}\lasso-senocr-worker-assets'
           LASSOINK_SENOCR_E2E_SHARED_DIR: '${{ runner.temp }}\lasso-senocr-worker-e2e'
           LASSOINK_SENOCR_APNG_FIXTURE: '${{ runner.temp }}\senocr-apng-negative.png'
-          LASSOINK_SENOCR_EXPORT_PROOF_ENABLED: ${{ (github.event.pull_request.head.ref == 'feat/document-exports' || github.event.pull_request.head.ref == 'feat/project-workflow') && '1' || '0' }}
+          LASSOINK_SENOCR_EXPORT_PROOF_ENABLED: ${{ (github.event.pull_request.head.ref == 'feat/document-exports' || github.event.pull_request.head.ref == 'feat/project-workflow' || github.event.pull_request.head.ref == 'fix/project-capacity-recovery') && '1' || '0' }}
           LASSOINK_SENOCR_PRODUCTION_EXPORT_OUT: '${{ runner.temp }}\lassoink-senocr-production-export'
           LASSOINK_SENOCR_EXPORT_PROOF_DIR: '${{ runner.temp }}\lassoink-senocr-production-export-proof'
           HF_HUB_DISABLE_TELEMETRY: '1'
@@ -337,7 +338,7 @@ jobs:
         run: cargo +1.100.0 test --locked --workspace senocr_full_precision_raster_worker_integrates_with_m4_parent -- --ignored --test-threads=1
 
       - name: Set up signed Temurin for production PDF proof
-        if: github.event.pull_request.head.ref == 'feat/document-exports' || github.event.pull_request.head.ref == 'feat/project-workflow'
+        if: github.event.pull_request.head.ref == 'feat/document-exports' || github.event.pull_request.head.ref == 'feat/project-workflow' || github.event.pull_request.head.ref == 'fix/project-capacity-recovery'
         uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
         with:
           distribution: temurin
@@ -348,7 +349,7 @@ jobs:
           force-download: true
 
       - name: Download and verify pinned PDFBox for production PDF proof
-        if: github.event.pull_request.head.ref == 'feat/document-exports' || github.event.pull_request.head.ref == 'feat/project-workflow'
+        if: github.event.pull_request.head.ref == 'feat/document-exports' || github.event.pull_request.head.ref == 'feat/project-workflow' || github.event.pull_request.head.ref == 'fix/project-capacity-recovery'
         shell: pwsh
         run: |
           $runnerTemp = [IO.Path]::GetFullPath($env:RUNNER_TEMP)
@@ -376,7 +377,7 @@ jobs:
           LASSOINK_EXPECTED_HEAD_REF: ${{ github.event.pull_request.head.ref || '' }}
           LASSOINK_SENOCR_ASSET_ROOT: '${{ runner.temp }}\lasso-senocr-worker-assets'
           LASSOINK_SENOCR_E2E_SHARED_DIR: '${{ runner.temp }}\lasso-senocr-worker-e2e'
-          LASSOINK_SENOCR_EXPORT_PROOF_ENABLED: ${{ (github.event.pull_request.head.ref == 'feat/document-exports' || github.event.pull_request.head.ref == 'feat/project-workflow') && '1' || '0' }}
+          LASSOINK_SENOCR_EXPORT_PROOF_ENABLED: ${{ (github.event.pull_request.head.ref == 'feat/document-exports' || github.event.pull_request.head.ref == 'feat/project-workflow' || github.event.pull_request.head.ref == 'fix/project-capacity-recovery') && '1' || '0' }}
           LASSOINK_SENOCR_PRODUCTION_EXPORT_OUT: '${{ runner.temp }}\lassoink-senocr-production-export'
           LASSOINK_SENOCR_EXPORT_PROOF_DIR: '${{ runner.temp }}\lassoink-senocr-production-export-proof'
           HF_HUB_DISABLE_TELEMETRY: '1'
@@ -392,7 +393,7 @@ jobs:
         run: cargo +1.100.0 test --locked --workspace senocr_f4_convert_human_correction_export_e2e -- --ignored --test-threads=1
 
       - name: Independently inspect actual production DOCX and PDF outputs
-        if: github.event.pull_request.head.ref == 'feat/document-exports' || github.event.pull_request.head.ref == 'feat/project-workflow'
+        if: github.event.pull_request.head.ref == 'feat/document-exports' || github.event.pull_request.head.ref == 'feat/project-workflow' || github.event.pull_request.head.ref == 'fix/project-capacity-recovery'
         shell: pwsh
         run: |
           $runnerTemp = [IO.Path]::GetFullPath($env:RUNNER_TEMP)
@@ -673,19 +674,26 @@ jobs:
           }
 
   project-workflow-capacity:
-    name: Fixed synthetic project journal capacity and recovery proof
+    name: Hosted synthetic project storage capacity and recovery proof
     if: >-
       github.repository == 'Herzchens/LassoInk' &&
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.base.ref == 'main' &&
-      github.event.pull_request.head.ref == 'feat/project-workflow'
+      github.event.pull_request.head.ref == 'fix/project-capacity-recovery'
+    needs: verify
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 40
     permissions:
       contents: read
+    env:
+      LASSOINK_RUN_PROJECT_CAPACITY_TESTS: '1'
+      LASSOINK_CAPACITY_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+      LASSOINK_EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      LASSOINK_EXPECTED_HEAD_REF: ${{ github.event.pull_request.head.ref }}
     steps:
       - name: Guard exact same-repository hosted Windows PR before checkout
+        id: capacity-guard
         shell: pwsh
         env:
           EXPECTED_REPOSITORY: ${{ github.repository }}
@@ -698,17 +706,34 @@ jobs:
           if ($env:EXPECTED_REPOSITORY -cne 'Herzchens/LassoInk') { throw 'Official repository guard failed.' }
           if ($env:EXPECTED_EVENT -cne 'pull_request') { throw 'Pull request event is required.' }
           if ($env:EXPECTED_HEAD_REPOSITORY -cne 'Herzchens/LassoInk') { throw 'Same-repository PR head is required.' }
-          if ($env:EXPECTED_BASE_REF -cne 'main' -or $env:EXPECTED_HEAD_REF -cne 'feat/project-workflow') { throw 'Project workflow PR guard failed.' }
+          if ($env:EXPECTED_BASE_REF -cne 'main') { throw 'The PR base must be main.' }
+          if ($env:EXPECTED_HEAD_REF -cne 'fix/project-capacity-recovery') { throw 'The capacity proof requires the owned recovery branch.' }
+          if ($env:GITHUB_HEAD_REF -cne $env:EXPECTED_HEAD_REF) { throw 'GitHub head ref differs from the guarded ref.' }
           if ($env:EXPECTED_HEAD_SHA -notmatch '^[0-9a-f]{40}$') { throw 'Exact PR head SHA is invalid.' }
           if ($env:CI -cne 'true' -or $env:GITHUB_ACTIONS -cne 'true') { throw 'GitHub Actions guard failed.' }
           if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') { throw 'Hosted Windows x64 is required.' }
           $runnerTemp = [System.IO.Path]::GetFullPath($env:RUNNER_TEMP)
+          $runnerDriveRoot = [System.IO.Path]::GetPathRoot($runnerTemp)
+          if ([string]::IsNullOrWhiteSpace($runnerDriveRoot)) { throw 'RUNNER_TEMP must resolve to a hosted volume.' }
+          $runnerDrive = [System.IO.DriveInfo]::new($runnerDriveRoot)
+          if (-not $runnerDrive.IsReady) { throw 'RUNNER_TEMP volume is not ready.' }
+          if ($runnerDrive.AvailableFreeSpace -lt 1GB) { throw 'Capacity proof requires at least 1 GiB free on the RUNNER_TEMP volume.' }
           $proofPath = [System.IO.Path]::GetFullPath((Join-Path $runnerTemp 'lassoink-project-capacity-proof.json'))
-          if ([System.IO.Path]::GetDirectoryName($proofPath) -cne $runnerTemp) { throw 'Proof output must stay directly under RUNNER_TEMP.' }
+          $sanityPath = [System.IO.Path]::GetFullPath((Join-Path $runnerTemp 'lassoink-project-capacity-sanity.json'))
+          foreach ($path in @($proofPath, $sanityPath)) {
+            if ([System.IO.Path]::GetDirectoryName($path) -cne $runnerTemp) { throw 'Proof output must stay directly under RUNNER_TEMP.' }
+            if (Test-Path -LiteralPath $path) { throw 'Proof output path already exists.' }
+          }
+          foreach ($name in @('lassoink-project-capacity-data', 'lassoink-project-capacity-full-data')) {
+            $fixtureRoot = [System.IO.Path]::GetFullPath((Join-Path $runnerTemp $name))
+            if ([System.IO.Path]::GetDirectoryName($fixtureRoot) -cne $runnerTemp) { throw 'Fixture output must stay directly under RUNNER_TEMP.' }
+            if (Test-Path -LiteralPath $fixtureRoot) { throw 'Fixture output root already exists.' }
+          }
           $lines = @(
             'LASSOINK_RUN_PROJECT_CAPACITY_TESTS=1',
-            "LASSOINK_PROJECT_CAPACITY_PROOF_OUT=$proofPath",
-            'LASSOINK_CAPACITY_HEAD_REPOSITORY=Herzchens/LassoInk'
+            'LASSOINK_CAPACITY_HEAD_REPOSITORY=Herzchens/LassoInk',
+            "LASSOINK_EXPECTED_HEAD_SHA=$($env:EXPECTED_HEAD_SHA)",
+            "LASSOINK_EXPECTED_HEAD_REF=$($env:EXPECTED_HEAD_REF)"
           )
           [System.IO.File]::AppendAllText($env:GITHUB_ENV, (($lines -join [System.Environment]::NewLine) + [System.Environment]::NewLine), [System.Text.UTF8Encoding]::new($false))
 
@@ -727,40 +752,53 @@ jobs:
           $actual = (git rev-parse HEAD).Trim()
           if ($actual -cne $env:EXPECTED_HEAD_SHA) { throw 'Checked-out commit does not match the exact PR head.' }
           if (-not (Test-Path -LiteralPath 'Cargo.lock' -PathType Leaf)) { throw 'The checked-in Cargo.lock is required.' }
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "LASSOINK_ACTUAL_HEAD_SHA=$actual$([System.Environment]::NewLine)", [System.Text.UTF8Encoding]::new($false))
 
       - name: Install pinned Rust 1.100.0 MSVC toolchain
         shell: pwsh
         run: rustup toolchain install 1.100.0 --profile minimal --component clippy --component rustfmt --target x86_64-pc-windows-msvc
 
-      - name: Run fixed synthetic capture-to-writer capacity and recovery proof
+      - name: Run the small payload-mix and rejection sanity check
         shell: pwsh
         env:
-          LASSOINK_RUN_PROJECT_CAPACITY_TESTS: '1'
+          LASSOINK_PROJECT_CAPACITY_PROOF_OUT: '${{ runner.temp }}\lassoink-project-capacity-sanity.json'
+        run: |
+          cargo +1.100.0 test --locked --workspace fixed_synthetic_project_capacity_sanity_hosted_windows -- --ignored --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'Small project capacity sanity check failed.' }
+
+      - name: Run the practical Direct-owned-data capacity and recovery proof
+        id: practical-capacity
+        shell: pwsh
+        env:
           LASSOINK_PROJECT_CAPACITY_PROOF_OUT: '${{ runner.temp }}\lassoink-project-capacity-proof.json'
-          LASSOINK_CAPACITY_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
-        run: cargo +1.100.0 test --locked --workspace fixed_synthetic_project_capacity_hosted_windows -- --ignored --test-threads=1
+        run: |
+          cargo +1.100.0 test --locked --workspace practical_direct_project_capacity_hosted_windows -- --ignored --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'Practical Direct-owned-data capacity proof failed.' }
 
       - name: Upload synthetic proof manifest only
-        if: always()
+        if: always() && steps.capacity-guard.outcome == 'success' && steps.practical-capacity.outcome != 'skipped'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: project-capacity-proof-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}\lassoink-project-capacity-proof.json
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 7
 
       - name: Remove fixed synthetic project files
-        if: always()
+        if: always() && steps.capacity-guard.outcome == 'success'
         shell: pwsh
         run: |
           $runnerTemp = [System.IO.Path]::GetFullPath($env:RUNNER_TEMP)
-          $fixtureRoot = [System.IO.Path]::GetFullPath((Join-Path $runnerTemp 'lassoink-project-capacity-data'))
-          if ([System.IO.Path]::GetDirectoryName($fixtureRoot) -cne $runnerTemp) { throw 'Synthetic cleanup escaped RUNNER_TEMP.' }
-          if (Test-Path -LiteralPath $fixtureRoot) { Remove-Item -LiteralPath $fixtureRoot -Recurse -Force
+          foreach ($name in @('lassoink-project-capacity-data', 'lassoink-project-capacity-full-data')) {
+            $fixtureRoot = [System.IO.Path]::GetFullPath((Join-Path $runnerTemp $name))
+            if ([System.IO.Path]::GetDirectoryName($fixtureRoot) -cne $runnerTemp) { throw 'Synthetic cleanup escaped RUNNER_TEMP.' }
+            if (Test-Path -LiteralPath $fixtureRoot) { Remove-Item -LiteralPath $fixtureRoot -Recurse -Force }
           }
-          $proofPath = [System.IO.Path]::GetFullPath((Join-Path $runnerTemp 'lassoink-project-capacity-proof.json'))
-          if ([System.IO.Path]::GetDirectoryName($proofPath) -cne $runnerTemp) { throw 'Proof cleanup escaped RUNNER_TEMP.' }
-          if (Test-Path -LiteralPath $proofPath -PathType Leaf) { Remove-Item -LiteralPath $proofPath -Force }
+          foreach ($name in @('lassoink-project-capacity-proof.json', 'lassoink-project-capacity-sanity.json')) {
+            $proofPath = [System.IO.Path]::GetFullPath((Join-Path $runnerTemp $name))
+            if ([System.IO.Path]::GetDirectoryName($proofPath) -cne $runnerTemp) { throw 'Proof cleanup escaped RUNNER_TEMP.' }
+            if (Test-Path -LiteralPath $proofPath -PathType Leaf) { Remove-Item -LiteralPath $proofPath -Force }
+          }
 
   html-file-preview:
     name: Verify production HTML file URL preview in Edge

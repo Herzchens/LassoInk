@@ -539,6 +539,7 @@ SENOCR_E2E_ALLOWED_HEAD_REFS = frozenset(
     {
         "feat/document-exports",
         "feat/project-workflow",
+        "fix/project-capacity-recovery",
         "feat/benchmark-fidelity",
         "feat/benchmark-observability",
         "feat/benchmark-resources",

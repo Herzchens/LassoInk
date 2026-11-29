@@ -4390,6 +4390,7 @@ pub(crate) mod tests {
                 expected_head_ref.as_str(),
                 "feat/document-exports"
                     | "feat/project-workflow"
+                    | "fix/project-capacity-recovery"
                     | "feat/benchmark-fidelity"
                     | "feat/benchmark-observability"
                     | "feat/benchmark-resources"

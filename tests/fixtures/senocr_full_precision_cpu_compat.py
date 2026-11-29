@@ -25,6 +25,7 @@ ALLOWED_BRANCHES = frozenset(
     {
         "feat/document-exports",
         "feat/project-workflow",
+        "fix/project-capacity-recovery",
         "feat/benchmark-fidelity",
         "feat/benchmark-observability",
         "feat/benchmark-resources",

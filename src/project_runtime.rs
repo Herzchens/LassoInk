@@ -13,15 +13,19 @@ use std::{
 use crate::{
     canvas::DirectCaptureEvent,
     journal::{
-        EditCommand, JournalEvent, JournalMetadata, JournalRecord, JournalReplayState,
-        JournalWriter, MetadataScope, RecognitionProjectionV1, RegionCorrectionV1,
-        StrokeInterruptionReason,
+        EditCommand, JournalError, JournalEvent, JournalMetadata, JournalRecord,
+        JournalReplayState, JournalStorageLimit, JournalWriter, MetadataScope,
+        RecognitionProjectionV1, RegionCorrectionV1, StrokeInterruptionReason,
     },
 };
 
-const COMMAND_CAPACITY: usize = 8;
-const ACK_CAPACITY: usize = 32;
-const QUEUED_SAMPLE_CAPACITY: u64 = 131_072;
+#[cfg(test)]
+use crate::journal::{JournalReadResult, SnapshotReplayResult};
+
+pub(crate) const COMMAND_CAPACITY: usize = 8;
+pub(crate) const ACK_CAPACITY: usize = 32;
+pub(crate) const QUEUED_SAMPLE_CAPACITY: u64 = 131_072;
+const CAPTURE_EVENT_RELEASE_CHUNK: usize = 64;
 
 enum Command {
     Capture {
@@ -44,6 +48,18 @@ enum Command {
     Metadata(JournalMetadata),
     SnapshotForConvert {
         batch_id: u64,
+    },
+    #[cfg(test)]
+    WriteSnapshotForCapacityProof {
+        path: std::path::PathBuf,
+    },
+    #[cfg(test)]
+    HashJournalForCapacityProof,
+    #[cfg(test)]
+    ReadJournalForCapacityProof,
+    #[cfg(test)]
+    LoadSnapshotForCapacityProof {
+        path: std::path::PathBuf,
     },
     RecognitionProjection {
         batch_id: u64,
@@ -72,6 +88,10 @@ pub(crate) enum ProjectWriterAck {
     CaptureFailed {
         batch_id: u64,
         records: Vec<JournalRecord>,
+        /// Events after the durable prefix, including the event rejected by the writer.
+        unwritten_events: Vec<DirectCaptureEvent>,
+        storage_limit: Option<JournalStorageLimit>,
+        writer_poisoned: bool,
         error: String,
     },
     EditCommitted {
@@ -82,13 +102,27 @@ pub(crate) enum ProjectWriterAck {
     EditFailed {
         batch_id: u64,
         error: String,
+        writer_poisoned: bool,
+        storage_limit: Option<JournalStorageLimit>,
     },
     MetadataCommitted(JournalRecord),
-    MetadataFailed(String),
+    MetadataFailed {
+        error: String,
+        writer_poisoned: bool,
+        storage_limit: Option<JournalStorageLimit>,
+    },
     ConvertSnapshot {
         batch_id: u64,
         state: Box<JournalReplayState>,
     },
+    #[cfg(test)]
+    SnapshotWritten(Result<(), String>),
+    #[cfg(test)]
+    CapacityFileHash(Result<String, String>),
+    #[cfg(test)]
+    CapacityJournalRead(Result<Box<JournalReadResult>, String>),
+    #[cfg(test)]
+    CapacitySnapshotRead(Result<Box<SnapshotReplayResult>, String>),
     RecognitionProjectionCommitted {
         batch_id: u64,
         record: JournalRecord,
@@ -97,6 +131,7 @@ pub(crate) enum ProjectWriterAck {
         batch_id: u64,
         error: String,
         writer_poisoned: bool,
+        storage_limit: Option<JournalStorageLimit>,
     },
     RegionCorrectionCommitted {
         batch_id: u64,
@@ -106,6 +141,7 @@ pub(crate) enum ProjectWriterAck {
         batch_id: u64,
         error: String,
         writer_poisoned: bool,
+        storage_limit: Option<JournalStorageLimit>,
     },
     Finished(Result<(), String>),
 }
@@ -157,7 +193,56 @@ impl ProjectWriterHandle {
         let worker = thread::Builder::new()
             .name("lassoink-project-writer".to_owned())
             .spawn(move || {
+                let mut storage_limit_failure: Option<(JournalStorageLimit, String)> = None;
+                let mut capture_line_failure: Option<String> = None;
                 while let Ok(command) = receiver.recv() {
+                    if let Some((limit, error)) = storage_limit_failure.as_ref() {
+                        if reject_command_after_storage_limit(
+                            &mut writer,
+                            &ack_sender,
+                            command,
+                            *limit,
+                            error,
+                        ) {
+                            break;
+                        }
+                        continue;
+                    }
+                    let command = if let Some(reason) = capture_line_failure.as_ref() {
+                        match command {
+                            Command::Capture { batch_id, events } => {
+                                let event_count = events.len();
+                                let sample_count = events
+                                    .iter()
+                                    .filter(|event| {
+                                        matches!(event, DirectCaptureEvent::PhysicalSample(_))
+                                    })
+                                    .count();
+                                let error = format!(
+                                    "capture stopped after a required record exceeded the journal line-size limit: {reason}"
+                                );
+                                if ack_sender
+                                    .send(ProjectWriterAck::CaptureFailed {
+                                        batch_id,
+                                        records: Vec::new(),
+                                        unwritten_events: events,
+                                        storage_limit: Some(JournalStorageLimit::LineBytes),
+                                        writer_poisoned: false,
+                                        error: format!(
+                                            "{error}; {event_count} events and {sample_count} samples were retained after the first rejected capture record"
+                                        ),
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                continue;
+                            }
+                            command => command,
+                        }
+                    } else {
+                        command
+                    };
                     match command {
                         Command::Capture { batch_id, events } => {
                             let total_events = events.len();
@@ -172,101 +257,152 @@ impl ProjectWriterHandle {
                                 let _ = ack_sender.send(ProjectWriterAck::CaptureFailed {
                                     batch_id,
                                     records,
+                                    unwritten_events: events,
+                                    storage_limit: None,
+                                    writer_poisoned: false,
                                     error: format!(
                                         "capture acknowledgement allocation failed before any of {total_events} events ({total_samples} samples) were written"
                                     ),
                                 });
                                 break;
                             }
+                            let mut pending_events = events;
                             let mut failure = None;
-                            for event in events {
+                            let mut failure_storage_limit = None;
+                            let mut failure_poisoned = false;
+                            let mut cap_error = None;
+                            let mut line_capture_error = None;
+                            let mut next_event = 0;
+                            while next_event < pending_events.len() {
+                                // Keep the original event in the bounded input vector until its
+                                // durable ACK succeeds. Only this one event is cloned for append.
+                                let event = pending_events[next_event].clone();
                                 let result = match event {
-                                    DirectCaptureEvent::StrokeStarted {
-                                        target,
-                                        view_frame,
-                                        app_arrival_elapsed_ns,
-                                    } => writer.start_stroke_record(
-                                        target,
-                                        view_frame,
-                                        app_arrival_elapsed_ns,
-                                    ),
-                                    DirectCaptureEvent::PhysicalSample(sample) => {
-                                        writer.append_sample_record(*sample)
+                                        DirectCaptureEvent::StrokeStarted {
+                                            target,
+                                            view_frame,
+                                            app_arrival_elapsed_ns,
+                                        } => writer.start_stroke_record(
+                                            target,
+                                            view_frame,
+                                            app_arrival_elapsed_ns,
+                                        ),
+                                        DirectCaptureEvent::PhysicalSample(sample) => {
+                                            writer.append_sample_record(*sample)
+                                        }
+                                        DirectCaptureEvent::StrokeCommitRequested {
+                                            target,
+                                            app_arrival_elapsed_ns,
+                                        } => writer.commit_stroke_record(
+                                            target,
+                                            app_arrival_elapsed_ns,
+                                        ),
+                                        DirectCaptureEvent::StrokeInterrupted {
+                                            target,
+                                            reason,
+                                            app_arrival_elapsed_ns,
+                                        } => writer.interrupt_stroke_record(
+                                            target,
+                                            reason,
+                                            app_arrival_elapsed_ns,
+                                        ),
+                                        DirectCaptureEvent::UnmatchedNativeUp {
+                                            pointer_id_requested,
+                                            source_device_handle_raw_session_scoped,
+                                            reason,
+                                            app_arrival_elapsed_ns,
+                                        } => {
+                                            let session_id = writer.active_session_id().to_owned();
+                                            let source_api = "direct-wm-pointer-pen-history";
+                                            let device_id =
+                                                source_device_handle_raw_session_scoped.map(
+                                                    |handle| {
+                                                        format!("session-scoped-handle-{handle:X}")
+                                                    },
+                                                );
+                                            writer.append_event_record(JournalEvent::Metadata(
+                                                JournalMetadata {
+                                                    scope: MetadataScope::Session,
+                                                    scope_id: session_id,
+                                                    // Session-scope metadata must not carry device
+                                                    // identifiers. Preserve the opaque source/device
+                                                    // values in the bounded value text instead.
+                                                    source_api: None,
+                                                    device_id: None,
+                                                    key: "unmatched-native-pointer-up".to_owned(),
+                                                    value: format!(
+                                                        "requested_pointer_id={pointer_id_requested}; source_api={source_api}; source_device_handle_raw_session_scoped={source_device_handle_raw_session_scoped:?}; device_id={device_id:?}; reason={reason:?}"
+                                                    ),
+                                                    provenance: "native WM_POINTERUP did not prove a stroke commit; source API and opaque session-scoped device handle are recorded in the value; source raw message/history remains in the M1 diagnostic session".to_owned(),
+                                                    app_arrival_elapsed_ns,
+                                                },
+                                            ))
+                                        }
+                                    };
+                                    match result {
+                                        Ok(record) => {
+                                            records.push(record);
+                                            next_event += 1;
+                                            if next_event >= CAPTURE_EVENT_RELEASE_CHUNK {
+                                                pending_events.drain(..next_event);
+                                                next_event = 0;
+                                            }
+                                        }
+                                        Err(error) => {
+                                            let written_samples = records
+                                                .iter()
+                                                .filter(|record: &&JournalRecord| {
+                                                    matches!(
+                                                        &record.event,
+                                                        JournalEvent::PhysicalSample(_)
+                                                    )
+                                                })
+                                                .count();
+                                            failure_storage_limit = error.storage_limit;
+                                            failure_poisoned = writer.is_poisoned();
+                                            if let Some(limit) = failure_storage_limit
+                                                && !failure_poisoned
+                                            {
+                                                if limit.is_global_capacity() {
+                                                    cap_error = Some(error.to_string());
+                                                } else if limit == JournalStorageLimit::LineBytes {
+                                                    line_capture_error = Some(error.to_string());
+                                                }
+                                            }
+                                            failure = Some(format!(
+                                                "{error}; {} of {total_events} capture events and {written_samples} of {total_samples} samples were durably written before failure",
+                                                records.len()
+                                            ));
+                                            // The current event was not acknowledged. Drop only
+                                            // the already-durable prefix; retain this exact event
+                                            // and every later event in the same allocation.
+                                            pending_events.drain(..next_event);
+                                            break;
+                                        }
                                     }
-                                    DirectCaptureEvent::StrokeCommitRequested {
-                                        target,
-                                        app_arrival_elapsed_ns,
-                                    } => {
-                                        writer.commit_stroke_record(target, app_arrival_elapsed_ns)
-                                    }
-                                    DirectCaptureEvent::StrokeInterrupted {
-                                        target,
-                                        reason,
-                                        app_arrival_elapsed_ns,
-                                    } => writer.interrupt_stroke_record(
-                                        target,
-                                        reason,
-                                        app_arrival_elapsed_ns,
-                                    ),
-                                    DirectCaptureEvent::UnmatchedNativeUp {
-                                        pointer_id_requested,
-                                        source_device_handle_raw_session_scoped,
-                                        reason,
-                                        app_arrival_elapsed_ns,
-                                    } => {
-                                        let session_id = writer.active_session_id().to_owned();
-                                        let source_api = "direct-wm-pointer-pen-history";
-                                        let device_id = source_device_handle_raw_session_scoped
-                                            .map(|handle| format!("session-scoped-handle-{handle:X}"));
-                                        writer.append_event_record(JournalEvent::Metadata(
-                                            JournalMetadata {
-                                                scope: MetadataScope::Session,
-                                                scope_id: session_id,
-                                                // Session-scope metadata must not carry device
-                                                // identifiers. Preserve the opaque source/device
-                                                // values in the bounded value text instead.
-                                                source_api: None,
-                                                device_id: None,
-                                                key: "unmatched-native-pointer-up".to_owned(),
-                                                value: format!(
-                                                    "requested_pointer_id={pointer_id_requested}; source_api={source_api}; source_device_handle_raw_session_scoped={source_device_handle_raw_session_scoped:?}; device_id={device_id:?}; reason={reason:?}"
-                                                ),
-                                                provenance: "native WM_POINTERUP did not prove a stroke commit; source API and opaque session-scoped device handle are recorded in the value; source raw message/history remains in the M1 diagnostic session".to_owned(),
-                                                app_arrival_elapsed_ns,
-                                            },
-                                        ))
-                                    }
-                                };
-                                match result {
-                                    Ok(record) => records.push(record),
-                                    Err(error) => {
-                                        let written_samples = records
-                                            .iter()
-                                            .filter(|record: &&JournalRecord| {
-                                                matches!(
-                                                    &record.event,
-                                                    JournalEvent::PhysicalSample(_)
-                                                )
-                                            })
-                                            .count();
-                                        failure = Some(format!(
-                                            "{error}; {} of {total_events} capture events and {written_samples} of {total_samples} samples were durably written before failure",
-                                            records.len()
-                                        ));
-                                        break;
-                                    }
-                                }
                             }
                             let had_failure = failure.is_some();
                             let acknowledgement = match failure {
                                 Some(error) => ProjectWriterAck::CaptureFailed {
                                     batch_id,
                                     records,
+                                    unwritten_events: pending_events,
+                                    storage_limit: failure_storage_limit,
+                                    writer_poisoned: failure_poisoned,
                                     error,
                                 },
                                 None => ProjectWriterAck::CaptureCommitted { batch_id, records },
                             };
-                            if ack_sender.send(acknowledgement).is_err() || had_failure {
+                            if ack_sender.send(acknowledgement).is_err() {
+                                break;
+                            }
+                            if let (Some(limit), Some(error)) =
+                                (failure_storage_limit, cap_error)
+                            {
+                                storage_limit_failure = Some((limit, error));
+                            } else if let Some(error) = line_capture_error {
+                                capture_line_failure = Some(error);
+                            } else if had_failure {
                                 break;
                             }
                         }
@@ -277,19 +413,28 @@ impl ProjectWriterHandle {
                         } => {
                             let result =
                                 writer.apply_edit_action_record(app_arrival_elapsed_ns, command);
+                            let mut cap_failure = None;
                             let acknowledgement = match result {
                                 Ok(record) => ProjectWriterAck::EditCommitted {
                                     batch_id,
                                     record,
                                     projection: Box::new(writer.replay_state().clone()),
                                 },
-                                Err(error) => ProjectWriterAck::EditFailed {
-                                    batch_id,
-                                    error: error.to_string(),
-                                },
+                                Err(error) => {
+                                    cap_failure = classify_storage_limit_failure(&error, &writer);
+                                    ProjectWriterAck::EditFailed {
+                                        batch_id,
+                                        error: error.to_string(),
+                                        writer_poisoned: writer.is_poisoned(),
+                                        storage_limit: error.storage_limit,
+                                    }
+                                }
                             };
                             if ack_sender.send(acknowledgement).is_err() || writer.is_poisoned() {
                                 break;
+                            }
+                            if let Some(cap_failure) = cap_failure {
+                                storage_limit_failure = Some(cap_failure);
                             }
                         }
                         Command::Undo {
@@ -297,19 +442,28 @@ impl ProjectWriterHandle {
                             app_arrival_elapsed_ns,
                         } => {
                             let result = writer.undo_last_edit_record(app_arrival_elapsed_ns);
+                            let mut cap_failure = None;
                             let acknowledgement = match result {
                                 Ok(record) => ProjectWriterAck::EditCommitted {
                                     batch_id,
                                     record,
                                     projection: Box::new(writer.replay_state().clone()),
                                 },
-                                Err(error) => ProjectWriterAck::EditFailed {
-                                    batch_id,
-                                    error: error.to_string(),
-                                },
+                                Err(error) => {
+                                    cap_failure = classify_storage_limit_failure(&error, &writer);
+                                    ProjectWriterAck::EditFailed {
+                                        batch_id,
+                                        error: error.to_string(),
+                                        writer_poisoned: writer.is_poisoned(),
+                                        storage_limit: error.storage_limit,
+                                    }
+                                }
                             };
                             if ack_sender.send(acknowledgement).is_err() || writer.is_poisoned() {
                                 break;
+                            }
+                            if let Some(cap_failure) = cap_failure {
+                                storage_limit_failure = Some(cap_failure);
                             }
                         }
                         Command::Redo {
@@ -317,30 +471,50 @@ impl ProjectWriterHandle {
                             app_arrival_elapsed_ns,
                         } => {
                             let result = writer.redo_last_edit_record(app_arrival_elapsed_ns);
+                            let mut cap_failure = None;
                             let acknowledgement = match result {
                                 Ok(record) => ProjectWriterAck::EditCommitted {
                                     batch_id,
                                     record,
                                     projection: Box::new(writer.replay_state().clone()),
                                 },
-                                Err(error) => ProjectWriterAck::EditFailed {
-                                    batch_id,
-                                    error: error.to_string(),
-                                },
+                                Err(error) => {
+                                    cap_failure = classify_storage_limit_failure(&error, &writer);
+                                    ProjectWriterAck::EditFailed {
+                                        batch_id,
+                                        error: error.to_string(),
+                                        writer_poisoned: writer.is_poisoned(),
+                                        storage_limit: error.storage_limit,
+                                    }
+                                }
                             };
                             if ack_sender.send(acknowledgement).is_err() || writer.is_poisoned() {
                                 break;
+                            }
+                            if let Some(cap_failure) = cap_failure {
+                                storage_limit_failure = Some(cap_failure);
                             }
                         }
                         Command::Metadata(metadata) => {
                             let result =
                                 writer.append_event_record(JournalEvent::Metadata(metadata));
+                            let mut cap_failure = None;
                             let acknowledgement = match result {
                                 Ok(record) => ProjectWriterAck::MetadataCommitted(record),
-                                Err(error) => ProjectWriterAck::MetadataFailed(error.to_string()),
+                                Err(error) => {
+                                    cap_failure = classify_storage_limit_failure(&error, &writer);
+                                    ProjectWriterAck::MetadataFailed {
+                                        error: error.to_string(),
+                                        writer_poisoned: writer.is_poisoned(),
+                                        storage_limit: error.storage_limit,
+                                    }
+                                }
                             };
                             if ack_sender.send(acknowledgement).is_err() || writer.is_poisoned() {
                                 break;
+                            }
+                            if let Some(cap_failure) = cap_failure {
+                                storage_limit_failure = Some(cap_failure);
                             }
                         }
                         Command::SnapshotForConvert { batch_id } => {
@@ -349,6 +523,56 @@ impl ProjectWriterHandle {
                                     batch_id,
                                     state: Box::new(writer.replay_state().clone()),
                                 })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        #[cfg(test)]
+                        Command::WriteSnapshotForCapacityProof { path } => {
+                            let result = writer
+                                .write_snapshot(&path)
+                                .map_err(|error| error.to_string());
+                            if ack_sender
+                                .send(ProjectWriterAck::SnapshotWritten(result))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        #[cfg(test)]
+                        Command::HashJournalForCapacityProof => {
+                            let result = writer
+                                .file_sha256_for_capacity_proof()
+                                .map_err(|error| error.to_string());
+                            if ack_sender
+                                .send(ProjectWriterAck::CapacityFileHash(result))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        #[cfg(test)]
+                        Command::ReadJournalForCapacityProof => {
+                            let result = writer
+                                .read_journal_for_capacity_proof()
+                                .map(Box::new)
+                                .map_err(|error| error.to_string());
+                            if ack_sender
+                                .send(ProjectWriterAck::CapacityJournalRead(result))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        #[cfg(test)]
+                        Command::LoadSnapshotForCapacityProof { path } => {
+                            let result = writer
+                                .load_with_snapshot_for_capacity_proof(&path)
+                                .map(Box::new)
+                                .map_err(|error| error.to_string());
+                            if ack_sender
+                                .send(ProjectWriterAck::CapacitySnapshotRead(result))
                                 .is_err()
                             {
                                 break;
@@ -378,16 +602,23 @@ impl ProjectWriterHandle {
                                 }
                                 Err(error) => {
                                     let writer_poisoned = writer.is_poisoned();
+                                    let storage_limit = error.storage_limit;
+                                    let cap_failure =
+                                        classify_storage_limit_failure(&error, &writer);
                                     if ack_sender
                                         .send(ProjectWriterAck::RecognitionProjectionFailed {
                                             batch_id,
                                             error: error.to_string(),
                                             writer_poisoned,
+                                            storage_limit,
                                         })
                                         .is_err()
                                         || writer_poisoned
                                     {
                                         break;
+                                    }
+                                    if let Some(cap_failure) = cap_failure {
+                                        storage_limit_failure = Some(cap_failure);
                                     }
                                 }
                             }
@@ -416,16 +647,23 @@ impl ProjectWriterHandle {
                                 }
                                 Err(error) => {
                                     let writer_poisoned = writer.is_poisoned();
+                                    let storage_limit = error.storage_limit;
+                                    let cap_failure =
+                                        classify_storage_limit_failure(&error, &writer);
                                     if ack_sender
                                         .send(ProjectWriterAck::RegionCorrectionFailed {
                                             batch_id,
                                             error: error.to_string(),
                                             writer_poisoned,
+                                            storage_limit,
                                         })
                                         .is_err()
                                         || writer_poisoned
                                     {
                                         break;
+                                    }
+                                    if let Some(cap_failure) = cap_failure {
+                                        storage_limit_failure = Some(cap_failure);
                                     }
                                 }
                             }
@@ -557,6 +795,32 @@ impl ProjectWriterHandle {
         self.try_send(Command::SnapshotForConvert { batch_id })
     }
 
+    #[cfg(test)]
+    pub(crate) fn try_write_snapshot_for_capacity_proof(
+        &mut self,
+        path: std::path::PathBuf,
+    ) -> Result<(), ProjectQueueError> {
+        self.try_send(Command::WriteSnapshotForCapacityProof { path })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_hash_journal_for_capacity_proof(&mut self) -> Result<(), ProjectQueueError> {
+        self.try_send(Command::HashJournalForCapacityProof)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_read_journal_for_capacity_proof(&mut self) -> Result<(), ProjectQueueError> {
+        self.try_send(Command::ReadJournalForCapacityProof)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_load_snapshot_for_capacity_proof(
+        &mut self,
+        path: std::path::PathBuf,
+    ) -> Result<(), ProjectQueueError> {
+        self.try_send(Command::LoadSnapshotForCapacityProof { path })
+    }
+
     /// Enqueues a derived projection after the exact frozen journal snapshot.
     /// Journal validation runs atomically in the writer immediately before
     /// append, so stale conversion failure does not poison a healthy writer.
@@ -657,15 +921,29 @@ impl ProjectWriterHandle {
         let mut output = Vec::new();
         while let Ok(acknowledgement) = self.acknowledgements.try_recv() {
             self.pending_commands = self.pending_commands.saturating_sub(1);
-            if let ProjectWriterAck::CaptureCommitted { records, .. }
-            | ProjectWriterAck::CaptureFailed { records, .. } = &acknowledgement
-            {
-                let samples = records
+            let completed_samples = match &acknowledgement {
+                ProjectWriterAck::CaptureCommitted { records, .. } => records
                     .iter()
                     .filter(|record| matches!(&record.event, JournalEvent::PhysicalSample(_)))
-                    .count() as u64;
-                self.pending_samples = self.pending_samples.saturating_sub(samples);
-            }
+                    .count()
+                    as u64,
+                ProjectWriterAck::CaptureFailed {
+                    records,
+                    unwritten_events,
+                    ..
+                } => {
+                    records
+                        .iter()
+                        .filter(|record| matches!(&record.event, JournalEvent::PhysicalSample(_)))
+                        .count() as u64
+                        + unwritten_events
+                            .iter()
+                            .filter(|event| matches!(event, DirectCaptureEvent::PhysicalSample(_)))
+                            .count() as u64
+                }
+                _ => 0,
+            };
+            self.pending_samples = self.pending_samples.saturating_sub(completed_samples);
             if matches!(&acknowledgement, ProjectWriterAck::Finished(_)) {
                 self.worker_stopped = true;
             }
@@ -747,6 +1025,111 @@ impl ProjectWriterHandle {
         }
         result
     }
+}
+
+/// Rejected accepted commands after an append-only capacity limit. Capture
+/// events are returned intact so the UI can retain the exact unwritten suffix.
+/// A real Finish command still invokes normal finalization, which may itself
+/// fail if the journal has no remaining capacity.
+fn classify_storage_limit_failure(
+    error: &JournalError,
+    writer: &JournalWriter,
+) -> Option<(JournalStorageLimit, String)> {
+    if writer.is_poisoned() {
+        return None;
+    }
+    error
+        .storage_limit
+        .filter(|limit| limit.is_global_capacity())
+        .map(|limit| (limit, error.to_string()))
+}
+
+fn reject_command_after_storage_limit(
+    writer: &mut JournalWriter,
+    ack_sender: &SyncSender<ProjectWriterAck>,
+    command: Command,
+    limit: JournalStorageLimit,
+    reason: &str,
+) -> bool {
+    let error = format!("journal storage limit {limit:?} was reached: {reason}");
+    let acknowledgement = match command {
+        Command::Capture { batch_id, events } => ProjectWriterAck::CaptureFailed {
+            batch_id,
+            records: Vec::new(),
+            unwritten_events: events,
+            storage_limit: Some(limit),
+            writer_poisoned: false,
+            error,
+        },
+        Command::Edit { batch_id, .. }
+        | Command::Undo { batch_id, .. }
+        | Command::Redo { batch_id, .. } => ProjectWriterAck::EditFailed {
+            batch_id,
+            error,
+            writer_poisoned: false,
+            storage_limit: Some(limit),
+        },
+        Command::Metadata(_) => ProjectWriterAck::MetadataFailed {
+            error,
+            writer_poisoned: false,
+            storage_limit: Some(limit),
+        },
+        Command::SnapshotForConvert { batch_id } => ProjectWriterAck::ConvertSnapshot {
+            batch_id,
+            state: Box::new(writer.replay_state().clone()),
+        },
+        #[cfg(test)]
+        Command::WriteSnapshotForCapacityProof { path } => {
+            let result = writer
+                .write_snapshot(&path)
+                .map_err(|error| error.to_string());
+            ProjectWriterAck::SnapshotWritten(result)
+        }
+        #[cfg(test)]
+        Command::HashJournalForCapacityProof => ProjectWriterAck::CapacityFileHash(
+            writer
+                .file_sha256_for_capacity_proof()
+                .map_err(|error| error.to_string()),
+        ),
+        #[cfg(test)]
+        Command::ReadJournalForCapacityProof => ProjectWriterAck::CapacityJournalRead(
+            writer
+                .read_journal_for_capacity_proof()
+                .map(Box::new)
+                .map_err(|error| error.to_string()),
+        ),
+        #[cfg(test)]
+        Command::LoadSnapshotForCapacityProof { path } => ProjectWriterAck::CapacitySnapshotRead(
+            writer
+                .load_with_snapshot_for_capacity_proof(&path)
+                .map(Box::new)
+                .map_err(|error| error.to_string()),
+        ),
+        Command::RecognitionProjection { batch_id, .. } => {
+            ProjectWriterAck::RecognitionProjectionFailed {
+                batch_id,
+                error,
+                writer_poisoned: false,
+                storage_limit: Some(limit),
+            }
+        }
+        Command::RegionCorrection { batch_id, .. } => ProjectWriterAck::RegionCorrectionFailed {
+            batch_id,
+            error,
+            writer_poisoned: false,
+            storage_limit: Some(limit),
+        },
+        Command::Finish {
+            app_arrival_elapsed_ns,
+            incomplete_reason,
+        } => {
+            let result = finish_writer(writer, app_arrival_elapsed_ns, incomplete_reason)
+                .map_err(|error| error.to_string());
+            let _ = ack_sender.send(ProjectWriterAck::Finished(result));
+            return true;
+        }
+    };
+    ack_sender.send(acknowledgement).is_err()
 }
 
 fn finish_writer(

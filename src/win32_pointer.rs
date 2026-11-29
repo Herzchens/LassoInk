@@ -72,13 +72,13 @@ const MI_WP_SIGNATURE_MASK: usize = 0xFFFF_FF00;
 const MI_WP_TOUCH_MASK: usize = 0x80;
 const GET_POINTER_TYPE_NAME: &[u8] = b"GetPointerType\0";
 const GET_POINTER_PEN_INFO_HISTORY_NAME: &[u8] = b"GetPointerPenInfoHistory\0";
-const MAX_HISTORY_ENTRIES: u32 = 65_536;
+pub(crate) const MAX_HISTORY_ENTRIES: u32 = 65_536;
 const MAX_HISTORY_FETCH_ATTEMPTS: u8 = 4;
 const MAX_NATIVE_PRESSURE: u32 = 1024;
 // Interim in-memory retention is capped at 4,096 records and 131,072 samples.
 // A single native history is separately capped at MAX_HISTORY_ENTRIES rows.
 pub(crate) const MAX_RETAINED_RECORDS: usize = 4_096;
-const MAX_RETAINED_SAMPLES: u64 = 131_072;
+pub(crate) const MAX_RETAINED_SAMPLES: u64 = 131_072;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CaptureSource {
@@ -3772,6 +3772,113 @@ fn own_sample(
         tilt: None,
         validation_issues,
     })
+}
+
+/// Builds fixed synthetic history through the same order and ownership path
+/// used by `capture_message`. This never calls a Windows pointer API.
+#[cfg(test)]
+// Preserve the individual native fields as explicit synthetic fixture inputs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn synthetic_owned_direct_history_batch(
+    message_sequence: u64,
+    message_kind: PointerMessageKind,
+    pointer_id: u32,
+    device_handle: isize,
+    target_hwnd: isize,
+    first_frame_id: u32,
+    first_qpc_count: u64,
+    app_arrival_elapsed_ns: u128,
+    sample_count: usize,
+) -> DirectPenHistoryBatch {
+    use windows_sys::Win32::{
+        Foundation::POINT,
+        UI::Input::Pointer::{
+            POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_UP,
+        },
+        UI::WindowsAndMessaging::{
+            PEN_MASK_PRESSURE, PT_PEN, WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE,
+        },
+    };
+
+    assert!(sample_count > 0);
+    assert!(sample_count <= MAX_HISTORY_ENTRIES as usize);
+    let history_count = u32::try_from(sample_count).expect("bounded history count fits u32");
+    let mut newest_first = Vec::with_capacity(sample_count);
+    for chronological_index in (0..sample_count).rev() {
+        // SAFETY: POINTER_PEN_INFO contains only scalar, point, and handle fields.
+        let mut native: POINTER_PEN_INFO = unsafe { std::mem::zeroed() };
+        native.pointerInfo.pointerType = PT_PEN;
+        native.pointerInfo.pointerId = pointer_id;
+        native.pointerInfo.frameId = first_frame_id.wrapping_add(chronological_index as u32);
+        native.pointerInfo.sourceDevice = device_handle;
+        native.pointerInfo.hwndTarget = target_hwnd;
+        let frame_id = first_frame_id.wrapping_add(chronological_index as u32);
+        let first = chronological_index == 0;
+        let release =
+            message_kind == PointerMessageKind::Up && chronological_index + 1 == sample_count;
+        native.pointerInfo.pointerFlags = POINTER_FLAG_INRANGE
+            | if release {
+                POINTER_FLAG_UP
+            } else {
+                POINTER_FLAG_INCONTACT
+                    | if message_kind == PointerMessageKind::Down && first {
+                        POINTER_FLAG_DOWN
+                    } else {
+                        0
+                    }
+            };
+        native.pointerInfo.ptPixelLocationRaw = POINT {
+            x: 200 + (frame_id % 600) as i32,
+            y: 100 + ((frame_id / 600) % 400) as i32,
+        };
+        native.pointerInfo.ptHimetricLocationRaw = POINT {
+            x: (200 + (frame_id % 600) as i32) * 100,
+            y: (100 + ((frame_id / 600) % 400) as i32) * 100,
+        };
+        native.pointerInfo.dwTime =
+            (message_sequence as u32).wrapping_add(chronological_index as u32);
+        native.pointerInfo.historyCount = history_count;
+        native.pointerInfo.InputData = i32::try_from(chronological_index).unwrap_or(i32::MAX);
+        native.pointerInfo.PerformanceCount =
+            first_qpc_count.saturating_add(chronological_index as u64);
+        native.penMask = PEN_MASK_PRESSURE;
+        native.pressure = 512;
+        newest_first.push(native);
+    }
+
+    let samples = normalize_newest_first(newest_first)
+        .into_iter()
+        .enumerate()
+        .map(|(chronological_index, native)| {
+            own_sample(
+                native,
+                pointer_id,
+                history_count - 1 - chronological_index as u32,
+                chronological_index as u32,
+            )
+            .expect("fixed synthetic native pen frame must be ownable")
+        })
+        .collect();
+    let message_id_raw = match message_kind {
+        PointerMessageKind::Down => WM_POINTERDOWN,
+        PointerMessageKind::Update => WM_POINTERUPDATE,
+        PointerMessageKind::Up => WM_POINTERUP,
+    };
+    DirectPenHistoryBatch {
+        source: CaptureSource::DirectWmPointerPenHistory,
+        message_sequence,
+        message_id_raw,
+        message_hwnd_raw_session_scoped: target_hwnd,
+        message_time_ms_raw: Some(message_sequence as u32),
+        message_kind,
+        pointer_id_requested: pointer_id,
+        hook_observed_elapsed_ns: app_arrival_elapsed_ns,
+        hook_qpc_count_raw: Some(first_qpc_count.saturating_add(sample_count as u64)),
+        hook_qpc_issue: None,
+        qpc_frequency_hz: Some(10_000_000),
+        native_history_count: history_count,
+        samples,
+    }
 }
 
 fn push_validation_issue(

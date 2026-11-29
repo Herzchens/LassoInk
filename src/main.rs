@@ -33,9 +33,10 @@ use convert::{
 use correction::{CorrectionSession, CorrectionTextEditor};
 use journal::{
     EditCommand, JournalEvent, JournalHeader, JournalMetadata, JournalRecord, JournalReplayState,
-    JournalWriter, MetadataScope, RegionCorrectionActionV1, StoredRecognitionProjection,
-    StrokeInterruptionReason, StrokeViewFrame, migrate_schema_one_to_four,
-    migrate_schema_three_to_four, migrate_schema_two_to_four, read_journal,
+    JournalStorageLimit, JournalWriter, MetadataScope, RegionCorrectionActionV1,
+    StoredRecognitionProjection, StrokeInterruptionReason, StrokeViewFrame,
+    migrate_schema_one_to_four, migrate_schema_three_to_four, migrate_schema_two_to_four,
+    read_journal,
 };
 use process_cpu::{
     PROCESS_CPU_SCOPE, measure as measure_process_cpu, snapshot as process_cpu_snapshot,
@@ -163,6 +164,10 @@ struct ProbeApp {
     // Test-only replacement for choosing a native close prompt response.
     #[cfg(test)]
     poisoned_close_choice_override: Option<project_dialog::CloseChoice>,
+    #[cfg(test)]
+    project_capacity_close_choice_override: Option<project_dialog::CloseChoice>,
+    #[cfg(test)]
+    project_window_launch_override: Option<Vec<bool>>,
     correction_session: Option<CorrectionSession>,
     pending_correction: Option<PendingCorrectionWrite>,
     pending_export: Option<PendingExport>,
@@ -193,6 +198,8 @@ struct ProbeApp {
     pending_record_cursor: PendingRecordCursor,
     next_project_batch_id: u64,
     deferred_capture_batch: Option<(u64, u64, Vec<DirectCaptureEvent>)>,
+    unwritten_capture_batches: Vec<UnwrittenCaptureBatch>,
+    project_capacity_recovery: Option<ProjectCapacityRecovery>,
     project_incomplete_reason: Option<String>,
     project_recovery_note: Option<String>,
     historical_interrupted_strokes_at_start: usize,
@@ -470,6 +477,26 @@ struct PendingCorrectionWrite {
     enqueued: bool,
 }
 
+struct UnwrittenCaptureBatch {
+    batch_id: u64,
+    events: Vec<DirectCaptureEvent>,
+}
+
+struct ProjectCapacityRecovery {
+    limit: JournalStorageLimit,
+    global_capacity_stop: bool,
+}
+
+impl ProjectCapacityRecovery {
+    fn limit_label(&self) -> &'static str {
+        match self.limit {
+            JournalStorageLimit::RecordCount => "record-count",
+            JournalStorageLimit::LineBytes => "journal-line-size",
+            JournalStorageLimit::FileBytes => "journal-file-size",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DirectUiPointerRoute {
     Canvas,
@@ -646,6 +673,13 @@ impl DirectUiPointerOwnerTracker {
     fn has_active_contact(&self) -> bool {
         !self.ui_owned.is_empty()
             || !self.canvas_owned.is_empty()
+            || !self.modal_owned.is_empty()
+            || !self.modal_pointer_owned.is_empty()
+            || self.overflow_ui_owned.is_some()
+    }
+
+    fn has_active_non_canvas_contact(&self) -> bool {
+        !self.ui_owned.is_empty()
             || !self.modal_owned.is_empty()
             || !self.modal_pointer_owned.is_empty()
             || self.overflow_ui_owned.is_some()
@@ -2050,38 +2084,22 @@ impl ProbeApp {
         &mut self,
         operation: impl FnOnce(windows_sys::Win32::Foundation::HWND) -> T,
     ) -> Result<T, OwnedModalError> {
-        if self.owned_dialog_open {
-            return Err(OwnedModalError::AlreadyOpen);
-        }
-        if self.close_state != CloseState::Open
-            || self.has_active_ime_preedit()
-            || self.direct_input_tracker.active_stroke_count() > 0
-            || self.canvas_tool_gesture_tracker.has_active_gesture()
-            || self.direct_ui_pointer_owners.has_active_contact()
-            || self.canvas_selection_drag_start.is_some()
-            || self.canvas_move_drag_start.is_some()
-            || self.canvas_pan_drag_last.is_some()
-        {
-            return Err(OwnedModalError::ActiveInteraction);
-        }
-        if self.deferred_capture_batch.is_some() {
-            return Err(OwnedModalError::PendingCapture);
-        }
-        if self.modal_native_observer.is_some() {
-            return Err(OwnedModalError::PendingCapture);
-        }
-        {
-            let state = self.probe_state.borrow();
-            if !modal_capture_fence_ready(
-                &self.pending_record_cursor,
-                state.pending_records().len(),
-                state.pending_record_observation_sequences().len(),
-                state.pending_record_modal_ownership().len(),
-                self.deferred_capture_batch.is_some(),
-            ) {
-                return Err(OwnedModalError::PendingCapture);
-            }
-        }
+        self.with_owned_modal_mode(operation, false)
+    }
+
+    fn with_capacity_recovery_owned_modal<T>(
+        &mut self,
+        operation: impl FnOnce(windows_sys::Win32::Foundation::HWND) -> T,
+    ) -> Result<T, OwnedModalError> {
+        self.with_owned_modal_mode(operation, true)
+    }
+
+    fn with_owned_modal_mode<T>(
+        &mut self,
+        operation: impl FnOnce(windows_sys::Win32::Foundation::HWND) -> T,
+        allow_stopped_direct_input: bool,
+    ) -> Result<T, OwnedModalError> {
+        let _allow_stopped_direct_input = self.owned_modal_preflight(allow_stopped_direct_input)?;
         let owner = self
             .window
             .as_ref()
@@ -2162,6 +2180,63 @@ impl ProbeApp {
         }
         self.modal_native_observer = Some(native_observer);
         Ok(operation_result)
+    }
+
+    fn owned_modal_preflight(
+        &self,
+        allow_stopped_direct_input: bool,
+    ) -> Result<bool, OwnedModalError> {
+        if self.owned_dialog_open {
+            return Err(OwnedModalError::AlreadyOpen);
+        }
+        let allow_stopped_direct_input = allow_stopped_direct_input
+            && self.capture_mode == CaptureMode::DirectWmPointer
+            && self.project_capacity_recovery.is_some()
+            && !self.modal_observer_is_permanently_poisoned();
+        let has_active_owner_contact = if allow_stopped_direct_input {
+            self.direct_ui_pointer_owners
+                .has_active_non_canvas_contact()
+        } else {
+            self.direct_ui_pointer_owners.has_active_contact()
+        };
+        if self.close_state != CloseState::Open
+            || self.has_active_ime_preedit()
+            || (self.direct_input_tracker.active_stroke_count() > 0 && !allow_stopped_direct_input)
+            || self.canvas_tool_gesture_tracker.has_active_gesture()
+            || has_active_owner_contact
+            || self.canvas_selection_drag_start.is_some()
+            || self.canvas_move_drag_start.is_some()
+            || self.canvas_pan_drag_last.is_some()
+        {
+            return Err(OwnedModalError::ActiveInteraction);
+        }
+        if self.deferred_capture_batch.is_some() {
+            return Err(OwnedModalError::PendingCapture);
+        }
+        if self.modal_native_observer.is_some() {
+            return Err(OwnedModalError::PendingCapture);
+        }
+        {
+            let state = self.probe_state.borrow();
+            let pending_records = state.pending_records().len();
+            let fence_ready = if allow_stopped_direct_input {
+                self.deferred_capture_batch.is_none()
+                    && pending_records == state.pending_record_observation_sequences().len()
+                    && pending_records == state.pending_record_modal_ownership().len()
+            } else {
+                modal_capture_fence_ready(
+                    &self.pending_record_cursor,
+                    pending_records,
+                    state.pending_record_observation_sequences().len(),
+                    state.pending_record_modal_ownership().len(),
+                    self.deferred_capture_batch.is_some(),
+                )
+            };
+            if !fence_ready {
+                return Err(OwnedModalError::PendingCapture);
+            }
+        }
+        Ok(allow_stopped_direct_input)
     }
 
     fn show_owned_error(&mut self, title: &str, message: &str) {
@@ -4153,11 +4228,19 @@ impl ProbeApp {
     }
 
     fn launch_project_window(&mut self, open_existing: bool) {
+        let capture_stopped_at_capacity = self.capture_mode == CaptureMode::DirectWmPointer
+            && self.project_capacity_recovery.is_some();
+        let has_active_owner_contact = if capture_stopped_at_capacity {
+            self.direct_ui_pointer_owners
+                .has_active_non_canvas_contact()
+        } else {
+            self.direct_ui_pointer_owners.has_active_contact()
+        };
         if self.has_active_ime_preedit()
-            || self.direct_input_tracker.active_stroke_count() > 0
+            || (self.direct_input_tracker.active_stroke_count() > 0 && !capture_stopped_at_capacity)
             || self.canvas_tool_gesture_tracker.has_active_gesture()
-            || self.direct_ui_pointer_owners.has_active_contact()
-            || self.deferred_capture_batch.is_some()
+            || has_active_owner_contact
+            || (self.deferred_capture_batch.is_some() && !capture_stopped_at_capacity)
             || self.canvas_selection_drag_start.is_some()
             || self.canvas_move_drag_start.is_some()
             || self.canvas_pan_drag_last.is_some()
@@ -4168,6 +4251,11 @@ impl ProbeApp {
                 open_existing,
             });
             self.request_redraw();
+            return;
+        }
+        #[cfg(test)]
+        if let Some(launches) = self.project_window_launch_override.as_mut() {
+            launches.push(open_existing);
             return;
         }
         let directories = user_data::app_directories().ok();
@@ -4236,9 +4324,14 @@ impl ProbeApp {
                 );
             }
         };
-        let dialog_result = match self.with_owned_modal(|owner| {
-            project_dialog::choose_project_path(owner, &initial_directory, kind)
-        }) {
+        let dialog_operation =
+            |owner| project_dialog::choose_project_path(owner, &initial_directory, kind);
+        let dialog_result = if capture_stopped_at_capacity {
+            self.with_capacity_recovery_owned_modal(dialog_operation)
+        } else {
+            self.with_owned_modal(dialog_operation)
+        };
+        let dialog_result = match dialog_result {
             Ok(result) => result,
             Err(error) => {
                 cleanup_dialog_directories();
@@ -4838,6 +4931,8 @@ impl ProbeApp {
             }
             ClosePromptMode::GuardedOwnedModal => {}
         }
+        let capacity_close_recovery = self.capture_mode == CaptureMode::DirectWmPointer
+            && self.project_capacity_recovery.is_some();
         if self.modal_native_observer.is_some() {
             self.defer_owned_modal_request(DeferredOwnedModalRequest::CloseChoice);
             self.correction_panel_status =
@@ -4845,9 +4940,15 @@ impl ProbeApp {
             self.request_redraw();
             return;
         }
-        if self.direct_input_tracker.active_stroke_count() > 0
+        let has_active_owner_contact = if capacity_close_recovery {
+            self.direct_ui_pointer_owners
+                .has_active_non_canvas_contact()
+        } else {
+            self.direct_ui_pointer_owners.has_active_contact()
+        };
+        if (self.direct_input_tracker.active_stroke_count() > 0 && !capacity_close_recovery)
             || self.canvas_tool_gesture_tracker.has_active_gesture()
-            || self.direct_ui_pointer_owners.has_active_contact()
+            || has_active_owner_contact
             || self.canvas_selection_drag_start.is_some()
             || self.canvas_move_drag_start.is_some()
             || self.canvas_pan_drag_last.is_some()
@@ -4871,12 +4972,16 @@ impl ProbeApp {
             .as_ref()
             .is_some_and(CorrectionSession::is_dirty);
         let has_preedit = false;
-        let plan = close_request_plan(
-            self.deferred_capture_batch.is_some(),
-            self.pending_correction.is_some(),
-            draft_is_dirty,
-            has_preedit,
-        );
+        let plan = if capacity_close_recovery {
+            CloseRequestPlan::AskForChoice
+        } else {
+            close_request_plan(
+                self.deferred_capture_batch.is_some(),
+                self.pending_correction.is_some(),
+                draft_is_dirty,
+                has_preedit,
+            )
+        };
         match plan {
             CloseRequestPlan::WaitForCapturedBatch => {
                 self.correction_panel_status =
@@ -4900,22 +5005,58 @@ impl ProbeApp {
             CloseRequestPlan::AskForChoice => {}
         }
 
-        let message = "Save the correction? Yes saves committed text, No discards the draft, and Cancel keeps the project open.";
-        let close_choice =
-            match self.with_owned_modal(|owner| project_dialog::ask_close_choice(owner, message)) {
-                Ok(choice) => choice,
-                Err(error) => {
-                    self.correction_panel_status = error.status().to_owned();
-                    if matches!(
-                        error,
-                        OwnedModalError::PendingCapture | OwnedModalError::ActiveInteraction
-                    ) {
-                        self.defer_owned_modal_request(DeferredOwnedModalRequest::CloseChoice);
-                    }
-                    self.request_redraw();
-                    return;
-                }
+        let capacity_message;
+        let message = if capacity_close_recovery {
+            let recovery = self
+                .project_capacity_recovery
+                .as_ref()
+                .expect("capacity close recovery was checked");
+            capacity_message = if recovery.global_capacity_stop {
+                format!(
+                    "The project reached its {} limit. Earlier saved input remains; some recent pen input may not have been saved. Yes tries to save the correction and closes only after a real ACK; No discards only the text draft and closes this incomplete project; Cancel keeps it open.",
+                    recovery.limit_label()
+                )
+            } else {
+                format!(
+                    "A raw capture record exceeded the journal line-size limit of {} bytes; capture stopped to preserve input order. Earlier saved input remains; some recent pen input may not have been saved. Yes tries to save the correction and closes only after a real ACK; No discards only the text draft and closes this incomplete project; Cancel keeps it open.",
+                    journal::MAX_JOURNAL_LINE_BYTES
+                )
             };
+            capacity_message.as_str()
+        } else {
+            "Save the correction? Yes saves committed text, No discards the draft, and Cancel keeps the project open."
+        };
+        #[cfg(test)]
+        let injected_capacity_choice = if capacity_close_recovery {
+            self.project_capacity_close_choice_override.take()
+        } else {
+            None
+        };
+        #[cfg(not(test))]
+        let injected_capacity_choice: Option<project_dialog::CloseChoice> = None;
+        let close_choice_result = if let Some(choice) = injected_capacity_choice {
+            self.owned_modal_preflight(true).map(|_| choice)
+        } else if capacity_close_recovery {
+            self.with_capacity_recovery_owned_modal(|owner| {
+                project_dialog::ask_close_choice(owner, message)
+            })
+        } else {
+            self.with_owned_modal(|owner| project_dialog::ask_close_choice(owner, message))
+        };
+        let close_choice = match close_choice_result {
+            Ok(choice) => choice,
+            Err(error) => {
+                self.correction_panel_status = error.status().to_owned();
+                if matches!(
+                    error,
+                    OwnedModalError::PendingCapture | OwnedModalError::ActiveInteraction
+                ) {
+                    self.defer_owned_modal_request(DeferredOwnedModalRequest::CloseChoice);
+                }
+                self.request_redraw();
+                return;
+            }
+        };
         let resolution = resolve_close_choice(close_choice, draft_is_dirty, has_preedit);
         if self.modal_native_observer.is_some() && resolution != CloseChoiceResolution::Cancel {
             self.pending_close_choice_resolution = Some(resolution);
@@ -5082,6 +5223,21 @@ impl ProbeApp {
         if self.modal_observer_is_permanently_poisoned() {
             return false;
         }
+        if self.capture_mode == CaptureMode::DirectWmPointer
+            && self.project_capacity_recovery.is_some()
+        {
+            return self.modal_native_observer.is_none()
+                && !self.owned_dialog_open
+                && !self.canvas_tool_gesture_tracker.has_active_gesture()
+                && !self
+                    .direct_ui_pointer_owners
+                    .has_active_non_canvas_contact()
+                && self.canvas_selection_drag_start.is_none()
+                && self.canvas_move_drag_start.is_none()
+                && self.canvas_pan_drag_last.is_none()
+                && self.deferred_capture_batch.is_none()
+                && self.pending_correction.is_none();
+        }
         let has_active_contact = self.close_has_active_contact();
         let state = self.probe_state.borrow();
         close_resolution_transition_ready(
@@ -5128,7 +5284,13 @@ impl ProbeApp {
             self.defer_close_resolution_until_input_is_saved();
             return;
         }
-        if resolution != CloseChoiceResolution::Cancel {
+        let stopped_direct_capacity_save = resolution == CloseChoiceResolution::Save
+            && self.capture_mode == CaptureMode::DirectWmPointer
+            && self.project_capacity_recovery.is_some();
+        if resolution != CloseChoiceResolution::Cancel && !stopped_direct_capacity_save {
+            // Keep probe rows available while a capacity recovery Save is only
+            // being attempted. If the correction is rejected by the permanent
+            // cap, the app stays open and the user can still inspect/copy/retry.
             let _ = self.flush_pending_records();
         }
         match resolution {
@@ -5983,8 +6145,30 @@ impl ProbeApp {
                 ProjectWriterAck::CaptureCommitted { records, .. } => {
                     self.process_durable_capture_records(&records);
                 }
-                ProjectWriterAck::CaptureFailed { records, error, .. } => {
+                ProjectWriterAck::CaptureFailed {
+                    batch_id,
+                    records,
+                    unwritten_events,
+                    storage_limit: Some(limit),
+                    writer_poisoned: false,
+                    error: _,
+                } => {
                     self.process_durable_capture_records(&records);
+                    if limit.is_global_capacity() {
+                        self.enter_project_capacity_recovery(batch_id, unwritten_events, limit);
+                    } else if limit == JournalStorageLimit::LineBytes {
+                        self.enter_project_line_capture_recovery(batch_id, unwritten_events);
+                    }
+                }
+                ProjectWriterAck::CaptureFailed {
+                    records,
+                    batch_id,
+                    unwritten_events,
+                    error,
+                    ..
+                } => {
+                    self.process_durable_capture_records(&records);
+                    self.retain_unwritten_capture_batch(batch_id, unwritten_events);
                     self.mark_project_incomplete(format!("project capture write failed: {error}"));
                 }
                 ProjectWriterAck::EditCommitted {
@@ -6012,15 +6196,64 @@ impl ProbeApp {
                         window.request_redraw();
                     }
                 }
-                ProjectWriterAck::EditFailed { error, .. } => {
-                    self.canvas_status = format!("Edit was not committed: {error}");
+                ProjectWriterAck::EditFailed {
+                    error,
+                    writer_poisoned,
+                    storage_limit,
+                    ..
+                } => {
+                    if let Some(limit) =
+                        storage_limit.filter(|limit| !writer_poisoned && limit.is_global_capacity())
+                    {
+                        self.enter_project_capacity_recovery(0, Vec::new(), limit);
+                    } else if writer_poisoned {
+                        self.mark_project_incomplete(
+                            "project journal synchronization failed while saving an edit"
+                                .to_owned(),
+                        );
+                    }
+                    match storage_limit {
+                        Some(JournalStorageLimit::LineBytes) => {
+                            self.correction_panel_status = format!(
+                                "Edit was not committed because one journal record exceeds the line-size limit: {error}. Capture remains available; try a smaller edit."
+                            );
+                        }
+                        Some(_) => {
+                            self.correction_panel_status = format!(
+                                "Edit was not committed because the project journal storage limit was reached: {error}"
+                            );
+                        }
+                        None => {
+                            self.canvas_status = format!("Edit was not committed: {error}");
+                        }
+                    }
                     if let Some(window) = self.window.as_ref() {
                         window.request_redraw();
                     }
                 }
                 ProjectWriterAck::MetadataCommitted(_) => {}
-                ProjectWriterAck::MetadataFailed(error) => {
-                    self.mark_project_incomplete(format!("project metadata write failed: {error}"));
+                ProjectWriterAck::MetadataFailed {
+                    error,
+                    writer_poisoned,
+                    storage_limit,
+                } => {
+                    if let Some(limit) =
+                        storage_limit.filter(|limit| !writer_poisoned && limit.is_global_capacity())
+                    {
+                        self.enter_project_capacity_recovery(0, Vec::new(), limit);
+                    } else if writer_poisoned {
+                        self.mark_project_incomplete(format!(
+                            "project metadata write failed: {error}"
+                        ));
+                    } else if storage_limit == Some(JournalStorageLimit::LineBytes) {
+                        self.correction_panel_status = format!(
+                            "Project metadata was not saved because one record exceeds the line-size limit: {error}. Pen capture remains available."
+                        );
+                    } else {
+                        self.mark_project_incomplete(format!(
+                            "project metadata write failed: {error}"
+                        ));
+                    }
                 }
                 ProjectWriterAck::ConvertSnapshot { batch_id, state } => {
                     let export_pending = self.pending_export.as_ref().is_some_and(|pending| {
@@ -6032,6 +6265,11 @@ impl ProbeApp {
                         self.handle_convert_snapshot(batch_id, *state);
                     }
                 }
+                #[cfg(test)]
+                ProjectWriterAck::SnapshotWritten(_)
+                | ProjectWriterAck::CapacityFileHash(_)
+                | ProjectWriterAck::CapacityJournalRead(_)
+                | ProjectWriterAck::CapacitySnapshotRead(_) => {}
                 ProjectWriterAck::RecognitionProjectionCommitted { batch_id, record } => {
                     let matches_pending = self.pending_convert.as_ref().is_some_and(|pending| {
                         matches!(
@@ -6081,9 +6319,15 @@ impl ProbeApp {
                 }
                 ProjectWriterAck::RecognitionProjectionFailed {
                     batch_id,
-                    error: _,
+                    error,
                     writer_poisoned,
+                    storage_limit,
                 } => {
+                    if let Some(limit) =
+                        storage_limit.filter(|limit| !writer_poisoned && limit.is_global_capacity())
+                    {
+                        self.enter_project_capacity_recovery(0, Vec::new(), limit);
+                    }
                     let matches_pending = self.pending_convert.as_ref().is_some_and(|pending| {
                         matches!(
                             &pending.phase,
@@ -6100,6 +6344,14 @@ impl ProbeApp {
                         if writer_poisoned {
                             self.mark_project_incomplete(
                                 "project journal synchronization failed while saving the Convert result".to_owned(),
+                            );
+                        } else if storage_limit == Some(JournalStorageLimit::LineBytes) {
+                            self.correction_panel_status = format!(
+                                "Convert result was not saved because one journal record exceeds the line-size limit: {error}. Pen capture remains available."
+                            );
+                        } else if storage_limit.is_some() {
+                            self.correction_panel_status = format!(
+                                "Convert result was not saved because the project journal storage limit was reached: {error}"
                             );
                         } else if is_current {
                             self.canvas_status =
@@ -6172,9 +6424,15 @@ impl ProbeApp {
                 }
                 ProjectWriterAck::RegionCorrectionFailed {
                     batch_id,
-                    error: _,
+                    error,
                     writer_poisoned,
+                    storage_limit,
                 } => {
+                    if let Some(limit) =
+                        storage_limit.filter(|limit| !writer_poisoned && limit.is_global_capacity())
+                    {
+                        self.enter_project_capacity_recovery(0, Vec::new(), limit);
+                    }
                     let matches_pending = self
                         .pending_correction
                         .as_ref()
@@ -6188,8 +6446,17 @@ impl ProbeApp {
                                 .to_owned(),
                         );
                     } else if matches_pending {
-                        self.correction_panel_status =
-                            "Correction was stale or invalid; the draft is retained and can be copied or edited.".to_owned();
+                        self.correction_panel_status = match storage_limit {
+                            Some(JournalStorageLimit::LineBytes) => format!(
+                                "Correction was not saved because one journal record exceeds the line-size limit: {error}. The draft remains unsaved; copy it or make a smaller correction. Pen capture remains available."
+                            ),
+                            Some(limit) => format!(
+                                "Correction was not saved because the project journal {limit:?} limit was reached ({error}). The draft remains unsaved; copy it or start a new project before retrying."
+                            ),
+                            None => {
+                                "Correction was stale or invalid; the draft is retained and can be copied or edited.".to_owned()
+                            }
+                        };
                     }
                     if self.close_state == CloseState::AwaitingCorrectionSave {
                         self.close_state = CloseState::Open;
@@ -6839,6 +7106,132 @@ impl ProbeApp {
         }
     }
 
+    fn retain_unwritten_capture_batch(&mut self, batch_id: u64, events: Vec<DirectCaptureEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        self.unwritten_capture_batches
+            .push(UnwrittenCaptureBatch { batch_id, events });
+        self.unwritten_capture_batches
+            .sort_by_key(|batch| batch.batch_id);
+    }
+
+    fn unwritten_capture_recovery_counts(&self) -> (usize, usize) {
+        self.unwritten_capture_batches.iter().fold(
+            (0usize, 0usize),
+            |(event_count, sample_count), batch| {
+                (
+                    event_count.saturating_add(batch.events.len()),
+                    sample_count.saturating_add(direct_capture_sample_count(&batch.events)),
+                )
+            },
+        )
+    }
+
+    fn enter_project_capacity_recovery(
+        &mut self,
+        batch_id: u64,
+        events: Vec<DirectCaptureEvent>,
+        limit: JournalStorageLimit,
+    ) {
+        self.enter_project_capture_recovery(batch_id, events, limit, true);
+    }
+
+    fn enter_project_line_capture_recovery(
+        &mut self,
+        batch_id: u64,
+        events: Vec<DirectCaptureEvent>,
+    ) {
+        self.enter_project_capture_recovery(
+            batch_id,
+            events,
+            JournalStorageLimit::LineBytes,
+            false,
+        );
+    }
+
+    fn enter_project_capture_recovery(
+        &mut self,
+        batch_id: u64,
+        events: Vec<DirectCaptureEvent>,
+        limit: JournalStorageLimit,
+        global_capacity_stop: bool,
+    ) {
+        let first_failure = self.project_capacity_recovery.is_none();
+        self.retain_unwritten_capture_batch(batch_id, events);
+        if let Some((deferred_batch_id, _, deferred_events)) = self.deferred_capture_batch.take() {
+            self.retain_unwritten_capture_batch(deferred_batch_id, deferred_events);
+        }
+        self.deferred_canvas_intents.clear();
+        self.deferred_pane_actions.clear();
+        if let Some(recovery) = self.project_capacity_recovery.as_mut() {
+            if global_capacity_stop {
+                recovery.limit = limit;
+                recovery.global_capacity_stop = true;
+            }
+        } else {
+            self.project_capacity_recovery = Some(ProjectCapacityRecovery {
+                limit,
+                global_capacity_stop,
+            });
+        }
+        if first_failure {
+            let recovery = self
+                .project_capacity_recovery
+                .as_ref()
+                .expect("capacity recovery state was created");
+            let incomplete_reason = if recovery.global_capacity_stop {
+                format!("project journal {} limit reached", recovery.limit_label())
+            } else {
+                "a required capture record exceeded the journal line-size limit".to_owned()
+            };
+            self.mark_project_incomplete(incomplete_reason);
+        }
+        let label = self
+            .project_capacity_recovery
+            .as_ref()
+            .expect("capacity recovery state was created")
+            .limit_label();
+        let (retained_events, retained_samples) = self.unwritten_capture_recovery_counts();
+        let message = if self
+            .project_capacity_recovery
+            .as_ref()
+            .is_some_and(|recovery| recovery.global_capacity_stop)
+        {
+            format!(
+                "Project {label} limit reached. Earlier saved input remains; some recent pen input may not have been saved. {retained_samples} input {} across {retained_events} {} remain held in memory. Stay open to retain available recovery data, or explicitly confirm closing the incomplete project.",
+                if retained_samples == 1 {
+                    "sample"
+                } else {
+                    "samples"
+                },
+                if retained_events == 1 {
+                    "event"
+                } else {
+                    "events"
+                }
+            )
+        } else {
+            format!(
+                "A required raw capture record exceeded the journal line-size limit. Earlier saved input remains; some recent pen input may not have been saved. {retained_samples} input {} across {retained_events} {} remain held in memory. Capture stopped to preserve order. Stay open or explicitly confirm closing the incomplete project.",
+                if retained_samples == 1 {
+                    "sample"
+                } else {
+                    "samples"
+                },
+                if retained_events == 1 {
+                    "event"
+                } else {
+                    "events"
+                }
+            )
+        };
+        self.correction_panel_status = message;
+        if let Some(window) = self.window.as_ref() {
+            window.request_redraw();
+        }
+    }
+
     fn apply_capture_preview_events(
         &mut self,
         events: &[DirectCaptureEvent],
@@ -7381,12 +7774,13 @@ impl ProbeApp {
                 events,
             }) => {
                 self.deferred_pane_actions.clear();
+                let retained_events = events.len();
                 let omitted_samples = direct_capture_sample_count(&events);
                 self.discard_preview_capture_events(&events);
                 self.deferred_canvas_intents.clear();
+                self.retain_unwritten_capture_batch(stopped_batch_id, events);
                 self.mark_project_incomplete(format!(
-                    "project writer stopped during capture; batch {stopped_batch_id} had {} events and {omitted_samples} samples not accepted",
-                    events.len()
+                    "project writer stopped during capture; batch {stopped_batch_id} had {retained_events} events and {omitted_samples} samples not accepted"
                 ));
             }
             Err(ProjectQueueError::QueueFull | ProjectQueueError::WorkerStopped) => {
@@ -7520,26 +7914,27 @@ impl ProbeApp {
             self.drain_project_writer_acks();
         }
         if self.project_finish_result.is_none() {
-            let message =
-                joined.as_ref().err().cloned().unwrap_or_else(|| {
-                    "project writer stopped before confirming shutdown".to_owned()
-                });
-            self.startup_error = Some(format!("project journal remains partial: {message}"));
-            self.project_writer = None;
-            self.close_state = CloseState::Complete;
+            self.complete_async_project_close(joined);
             event_loop.exit();
             return;
         }
-        let finish_result = self
-            .project_finish_result
-            .take()
-            .unwrap_or_else(|| Err("project writer did not confirm finalization".to_owned()));
-        if let Err(error) = finish_result.and(joined) {
-            self.startup_error = Some(format!("project journal remains partial: {error}"));
+        self.complete_async_project_close(joined);
+        event_loop.exit();
+    }
+
+    fn complete_async_project_close(&mut self, joined: Result<(), String>) {
+        if let Some(finish_result) = self.project_finish_result.take() {
+            if let Err(error) = finish_result.and(joined) {
+                self.startup_error = Some(format!("project journal remains partial: {error}"));
+            }
+        } else {
+            let message = joined
+                .err()
+                .unwrap_or_else(|| "project writer stopped before confirming shutdown".to_owned());
+            self.startup_error = Some(format!("project journal remains partial: {message}"));
         }
         self.project_writer = None;
         self.close_state = CloseState::Complete;
-        event_loop.exit();
     }
 
     fn cancel_and_join_preparation_for_shutdown(&mut self) {
@@ -8697,6 +9092,10 @@ fn run_window(options: RunOptions) -> Result<(), Box<dyn Error>> {
         injected_modal_observer_poison: false,
         #[cfg(test)]
         poisoned_close_choice_override: None,
+        #[cfg(test)]
+        project_capacity_close_choice_override: None,
+        #[cfg(test)]
+        project_window_launch_override: None,
         correction_session: initial_correction_session,
         pending_correction: None,
         pending_export: None,
@@ -8727,6 +9126,8 @@ fn run_window(options: RunOptions) -> Result<(), Box<dyn Error>> {
         pending_record_cursor: PendingRecordCursor::default(),
         next_project_batch_id: 1,
         deferred_capture_batch: None,
+        unwritten_capture_batches: Vec::new(),
+        project_capacity_recovery: None,
         project_incomplete_reason: None,
         project_recovery_note: project_recovery_note.clone(),
         historical_interrupted_strokes_at_start,
@@ -11107,6 +11508,10 @@ mod convert_controller_tests {
             injected_modal_observer_poison: false,
             #[cfg(test)]
             poisoned_close_choice_override: None,
+            #[cfg(test)]
+            project_capacity_close_choice_override: None,
+            #[cfg(test)]
+            project_window_launch_override: None,
             correction_session: None,
             pending_correction: None,
             pending_export: None,
@@ -11137,6 +11542,8 @@ mod convert_controller_tests {
             pending_record_cursor: PendingRecordCursor::default(),
             next_project_batch_id: 10,
             deferred_capture_batch: None,
+            unwritten_capture_batches: Vec::new(),
+            project_capacity_recovery: None,
             project_incomplete_reason: None,
             project_recovery_note: None,
             historical_interrupted_strokes_at_start: 0,
@@ -11335,12 +11742,14 @@ mod f4_convert_mock_pipeline_tests {
             LocalConvertProviderV1, prepare_conversion,
         },
         journal::{
-            PhysicalSample, ProjectionInkBindingV1, ProjectionInputModalityV1,
-            ProjectionProviderProvenanceV1, ProjectionStrokeViewV1, RawPosition,
-            RecognitionCandidateV1, RecognitionProjectionV1, RegionCorrectionV1,
-            StoredRegionCorrection, StrokeRef,
+            JournalEvent, JournalHeader, JournalReadResult, JournalStorageLimit,
+            MAX_JOURNAL_TEXT_BYTES, MAX_RAW_PAYLOAD_BYTES, NativeTimestamp, PhysicalSample,
+            ProjectionInkBindingV1, ProjectionInputModalityV1, ProjectionProviderProvenanceV1,
+            ProjectionStrokeViewV1, RawPosition, RawPressure, RecognitionCandidateV1,
+            RecognitionProjectionV1, RegionCorrectionV1, SnapshotDisposition, SnapshotReplayResult,
+            StoredRegionCorrection, StrokeRef, default_snapshot_path, load_with_snapshot,
         },
-        project_runtime::ProjectWriterAck,
+        project_runtime::{ProjectWriterAck, ProjectWriterHandle},
         provider_protocol::{
             PROVIDER_PROTOCOL_VERSION, ProviderCandidateV1, ProviderCapabilitiesV1,
             ProviderIdentityV1, ProviderInputCapabilityV1, ProviderOutputCapabilityV1,
@@ -11348,11 +11757,17 @@ mod f4_convert_mock_pipeline_tests {
         },
         win32_pointer::{
             CaptureSource, CoordinateSpace, CoordinateUnits, DirectPenHistoryBatch,
-            OwnedPointerSample, PointerAttribution, PointerMessageKind, PressureValidity, RawPoint,
-            RawScreenPosition,
+            OwnedPointerSample, PointerAttribution, PointerMessageKind, PressureValidity,
+            ProbeRecord, RawPoint, RawScreenPosition,
         },
     };
-    use std::{fs, path::PathBuf, time::Duration};
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs,
+        io::{BufRead, BufReader, Read, Write},
+        path::PathBuf,
+        time::{Duration, Instant},
+    };
 
     struct ReleaseWorkerOnDrop(PathBuf);
 
@@ -11782,6 +12197,10 @@ mod f4_convert_mock_pipeline_tests {
             injected_modal_observer_poison: false,
             #[cfg(test)]
             poisoned_close_choice_override: None,
+            #[cfg(test)]
+            project_capacity_close_choice_override: None,
+            #[cfg(test)]
+            project_window_launch_override: None,
             correction_session: None,
             pending_correction: None,
             pending_export: None,
@@ -11812,6 +12231,8 @@ mod f4_convert_mock_pipeline_tests {
             pending_record_cursor: PendingRecordCursor::default(),
             next_project_batch_id: 1,
             deferred_capture_batch: None,
+            unwritten_capture_batches: Vec::new(),
+            project_capacity_recovery: None,
             project_incomplete_reason: None,
             project_recovery_note: None,
             historical_interrupted_strokes_at_start: 0,
@@ -12668,6 +13089,481 @@ mod f4_convert_mock_pipeline_tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    fn wait_for_app_project_writer_idle(app: &mut ProbeApp, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            app.drain_project_writer_acks();
+            if app
+                .project_writer
+                .as_ref()
+                .is_some_and(ProjectWriterHandle::is_idle)
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "project writer did not acknowledge the controller action"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn seed_long_id_line_cap_fixture(
+        path: &std::path::Path,
+        journal_id: &str,
+        session_id: &str,
+    ) -> (Vec<StrokeRef>, JournalReplayState, String) {
+        let mut writer = JournalWriter::create(
+            path.to_path_buf(),
+            JournalHeader {
+                journal_id: journal_id.to_owned(),
+                session_id: session_id.to_owned(),
+                config_id: Some("f4-synthetic-config".to_owned()),
+                device_model_declared: None,
+                tilt_supported_declared: Some(false),
+            },
+        )
+        .expect("17-target line-cap journal must be new");
+        let mut targets = Vec::new();
+        for index in 0_u32..17 {
+            let stroke_id = format!(
+                "line-cap-{index:02}-{}",
+                "x".repeat(MAX_JOURNAL_TEXT_BYTES - 12)
+            );
+            assert_eq!(stroke_id.len(), MAX_JOURNAL_TEXT_BYTES);
+            let target = direct_target(journal_id, session_id, &stroke_id);
+            let app_arrival_base = 10 + u128::from(index) * 3;
+            writer
+                .start_stroke(target.clone(), StrokeViewFrame::default(), app_arrival_base)
+                .unwrap();
+            let mut first = direct_sample(&target, u64::from(index + 1), i64::from(index));
+            first.app_arrival_elapsed_ns = app_arrival_base + 1;
+            writer.append_sample(first).unwrap();
+            writer
+                .commit_stroke(target.clone(), app_arrival_base + 2)
+                .unwrap();
+            targets.push(target);
+        }
+        drop(writer);
+
+        let replay = read_journal(path).expect("17-target line-cap prefix must replay");
+        let state = replay.state.clone();
+        drop(replay);
+        let prefix_hash = capacity_file_sha256(path);
+        (targets, state, prefix_hash)
+    }
+
+    fn line_cap_test_directory(name: &str) -> (PathBuf, SenocrExportTempDirectory) {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let directory =
+            std::env::temp_dir().join(format!("lassoink-{name}-{}-{nonce}", std::process::id()));
+        fs::create_dir(&directory).expect("create unique line-cap test directory");
+        (directory.clone(), SenocrExportTempDirectory(directory))
+    }
+
+    #[test]
+    fn oversized_edit_line_rejection_preserves_draft_and_direct_capture() {
+        let (directory, _cleanup) = line_cap_test_directory("line-cap-controller-edit");
+        let journal_id = "line-cap-controller-project";
+        let session_id = PANE_SCROLL_SESSION_ID;
+        let project_path = directory.join("project.inkj");
+        let (targets, prefix_state, prefix_sha256) =
+            seed_long_id_line_cap_fixture(&project_path, journal_id, session_id);
+        assert_eq!(prefix_state.physical_samples.len(), 17);
+
+        let writer = ProjectWriterHandle::spawn(
+            JournalWriter::open_append(project_path.clone())
+                .expect("line-cap prefix must reopen for controller checks"),
+        )
+        .unwrap();
+        let mut app = make_test_app(
+            project_path,
+            journal_id.to_owned(),
+            session_id.to_owned(),
+            writer,
+            None,
+            CanvasScene::default(),
+            Instant::now(),
+        );
+        app.client_size = Some((1280, 720));
+        app.canvas_origin = Some(CanvasOrigin {
+            x_screen_px: 0,
+            y_screen_px: 0,
+        });
+        let (correction_session, _, _, draft_text) = scroll_state_correction_session(journal_id);
+        assert!(correction_session.is_dirty());
+        app.correction_session = Some(correction_session);
+        let draft_before = app.correction_session.as_ref().unwrap().text().to_owned();
+        assert!(draft_before.contains(&draft_text));
+
+        app.submit_project_edit(
+            EditCommand::StrokeVisibility {
+                targets: targets.clone(),
+                visible: false,
+            },
+            "Oversized line-cap edit",
+        );
+        wait_for_app(&mut app, Duration::from_secs(10), |app| {
+            app.correction_panel_status.contains("line-size limit")
+        });
+        assert!(app.project_incomplete_reason.is_none());
+        assert!(app.project_capacity_recovery.is_none());
+        assert!(app.correction_session.as_ref().unwrap().is_dirty());
+        assert_eq!(
+            app.correction_session.as_ref().unwrap().text(),
+            draft_before
+        );
+        let after_rejected_edit = capacity_writer_journal_read(
+            app.project_writer.as_mut().unwrap(),
+            Instant::now() + Duration::from_secs(10),
+        );
+        assert_eq!(after_rejected_edit.state, prefix_state);
+        drop(after_rejected_edit);
+        assert_eq!(
+            capacity_writer_file_sha256(
+                app.project_writer.as_mut().unwrap(),
+                Instant::now() + Duration::from_secs(10)
+            ),
+            prefix_sha256
+        );
+
+        app.submit_project_edit(
+            EditCommand::StrokeVisibility {
+                targets: vec![targets[0].clone()],
+                visible: false,
+            },
+            "Smaller line-cap edit",
+        );
+        wait_for_app_project_writer_idle(&mut app, Duration::from_secs(10));
+        assert!(app.project_incomplete_reason.is_none());
+        assert!(app.project_capacity_recovery.is_none());
+        let after_smaller_edit = capacity_writer_journal_read(
+            app.project_writer.as_mut().unwrap(),
+            Instant::now() + Duration::from_secs(10),
+        );
+        assert_eq!(
+            after_smaller_edit.state.last_sequence,
+            prefix_state.last_sequence + 1
+        );
+        assert_eq!(
+            after_smaller_edit.state.physical_samples,
+            prefix_state.physical_samples
+        );
+        drop(after_smaller_edit);
+
+        for (message_sequence, message_kind, first_frame_id, first_qpc_count) in [
+            (1, PointerMessageKind::Down, 1_000_000, 50_000_000),
+            (2, PointerMessageKind::Up, 1_000_001, 50_000_001),
+        ] {
+            let batch = fixed_capacity_batch(
+                message_sequence,
+                message_kind,
+                29,
+                first_frame_id,
+                first_qpc_count,
+                1,
+            );
+            app.probe_state
+                .borrow_mut()
+                .record(ProbeRecord::DirectPenHistory(batch));
+            app.process_pending_project_capture();
+            wait_for_app_project_writer_idle(&mut app, Duration::from_secs(10));
+            assert!(app.project_incomplete_reason.is_none());
+            assert!(app.project_capacity_recovery.is_none());
+        }
+        assert_eq!(app.direct_input_tracker.active_stroke_count(), 0);
+        assert!(app.correction_session.as_ref().unwrap().is_dirty());
+        assert_eq!(
+            app.correction_session.as_ref().unwrap().text(),
+            draft_before
+        );
+        let after_direct_capture = capacity_writer_journal_read(
+            app.project_writer.as_mut().unwrap(),
+            Instant::now() + Duration::from_secs(10),
+        );
+        assert_eq!(
+            after_direct_capture.state.last_sequence,
+            prefix_state.last_sequence + 5
+        );
+        assert_eq!(after_direct_capture.state.physical_samples.len(), 19);
+        assert!(after_direct_capture.state.active_strokes.is_empty());
+        drop(after_direct_capture);
+        assert_ne!(
+            capacity_writer_file_sha256(
+                app.project_writer.as_mut().unwrap(),
+                Instant::now() + Duration::from_secs(10)
+            ),
+            prefix_sha256
+        );
+
+        app.correction_session.as_mut().unwrap().cancel();
+        app.finish_project_writer().unwrap();
+    }
+
+    #[test]
+    fn raw_capture_line_cap_retains_suffix_and_stops_only_capture() {
+        let (directory, _cleanup) = line_cap_test_directory("line-cap-controller-capture");
+        let journal_id = "line-cap-raw-capture-project";
+        let session_id = "line-cap-raw-capture-session";
+        let project_path = directory.join("project.inkj");
+        let prefix_target = direct_target(journal_id, session_id, "existing-prefix-stroke");
+        let mut seed_writer = JournalWriter::create(
+            project_path.clone(),
+            JournalHeader {
+                journal_id: journal_id.to_owned(),
+                session_id: session_id.to_owned(),
+                config_id: Some("f4-synthetic-config".to_owned()),
+                device_model_declared: None,
+                tilt_supported_declared: Some(false),
+            },
+        )
+        .unwrap();
+        seed_writer
+            .start_stroke(prefix_target.clone(), StrokeViewFrame::default(), 10)
+            .unwrap();
+        let mut prefix_sample = direct_sample(&prefix_target, 1, 1);
+        prefix_sample.app_arrival_elapsed_ns = 11;
+        seed_writer.append_sample(prefix_sample).unwrap();
+        seed_writer
+            .commit_stroke(prefix_target.clone(), 12)
+            .unwrap();
+        drop(seed_writer);
+        let prefix_read = read_journal(&project_path).unwrap();
+        let prefix_state = prefix_read.state.clone();
+        drop(prefix_read);
+
+        let writer = ProjectWriterHandle::spawn(
+            JournalWriter::open_append(project_path.clone())
+                .expect("raw capture line-cap prefix must reopen"),
+        )
+        .unwrap();
+        let mut app = make_test_app(
+            project_path.clone(),
+            journal_id.to_owned(),
+            session_id.to_owned(),
+            writer,
+            None,
+            CanvasScene::default(),
+            Instant::now(),
+        );
+        app.client_size = Some((1280, 720));
+        app.canvas_origin = Some(CanvasOrigin {
+            x_screen_px: 0,
+            y_screen_px: 0,
+        });
+
+        let long_value = "!".repeat(MAX_JOURNAL_TEXT_BYTES);
+        let line_target = direct_target(journal_id, session_id, "line-cap-raw-target");
+        let mut oversized_sample = direct_sample(&line_target, 1, 2);
+        oversized_sample.app_arrival_elapsed_ns = 101;
+        oversized_sample.config_id = Some(long_value.clone());
+        let position = oversized_sample.position.as_mut().unwrap();
+        position.coordinate_space = long_value.clone();
+        position.units = long_value.clone();
+        oversized_sample.pressure = Some(RawPressure {
+            representation: long_value.clone(),
+            units: long_value.clone(),
+            value_raw: 512,
+            mask_raw: Some(1),
+            minimum_raw: Some(0),
+            maximum_raw: Some(1024),
+        });
+        oversized_sample.native_timestamp = Some(NativeTimestamp {
+            clock_domain: long_value.clone(),
+            units: long_value.clone(),
+            count_raw: 100,
+            frequency_hz: Some(10_000_000),
+        });
+        oversized_sample.contact_range_state = Some(long_value.clone());
+        oversized_sample.raw_payload = vec![0x5A; MAX_RAW_PAYLOAD_BYTES];
+        let expected_suffix = vec![DirectCaptureEvent::PhysicalSample(Box::new(
+            oversized_sample.clone(),
+        ))];
+        let capture_batch_id = app.allocate_project_batch_id().unwrap();
+        let capture_events = vec![
+            DirectCaptureEvent::StrokeStarted {
+                target: line_target.clone(),
+                view_frame: StrokeViewFrame::default(),
+                app_arrival_elapsed_ns: 100,
+            },
+            expected_suffix[0].clone(),
+        ];
+        app.project_writer
+            .as_mut()
+            .unwrap()
+            .try_capture_batch(capture_batch_id, capture_events)
+            .unwrap();
+        wait_for_app(&mut app, Duration::from_secs(10), |app| {
+            app.project_capacity_recovery
+                .as_ref()
+                .is_some_and(|recovery| !recovery.global_capacity_stop)
+        });
+        let capture_recovery = app.project_capacity_recovery.as_ref().unwrap();
+        assert_eq!(capture_recovery.limit, JournalStorageLimit::LineBytes);
+        assert!(!capture_recovery.global_capacity_stop);
+        assert!(
+            app.project_incomplete_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("line-size limit"))
+        );
+        assert!(app.correction_panel_status.contains("line-size limit"));
+        assert_eq!(app.unwritten_capture_batches.len(), 1);
+        assert_eq!(app.unwritten_capture_batches[0].batch_id, capture_batch_id);
+        assert_eq!(app.unwritten_capture_batches[0].events, expected_suffix);
+        assert_eq!(
+            direct_capture_sample_count(&app.unwritten_capture_batches[0].events),
+            1
+        );
+
+        let durable_line_prefix = capacity_writer_journal_read(
+            app.project_writer.as_mut().unwrap(),
+            Instant::now() + Duration::from_secs(10),
+        );
+        assert_eq!(
+            durable_line_prefix.state.last_sequence,
+            prefix_state.last_sequence + 1
+        );
+        assert_eq!(
+            durable_line_prefix.state.physical_samples.len(),
+            prefix_state.physical_samples.len()
+        );
+        assert!(
+            durable_line_prefix
+                .state
+                .active_strokes
+                .contains_key(&line_target)
+        );
+        let durable_line_state = durable_line_prefix.state.clone();
+        drop(durable_line_prefix);
+        let durable_line_hash = capacity_writer_file_sha256(
+            app.project_writer.as_mut().unwrap(),
+            Instant::now() + Duration::from_secs(10),
+        );
+
+        let later_target = direct_target(journal_id, session_id, "capture-after-line-stop");
+        let mut later_sample = direct_sample(&later_target, 1, 3);
+        later_sample.app_arrival_elapsed_ns = 202;
+        let later_events = vec![
+            DirectCaptureEvent::StrokeStarted {
+                target: later_target,
+                view_frame: StrokeViewFrame::default(),
+                app_arrival_elapsed_ns: 200,
+            },
+            DirectCaptureEvent::PhysicalSample(Box::new(later_sample)),
+        ];
+        let later_batch_id = app.allocate_project_batch_id().unwrap();
+        app.project_writer
+            .as_mut()
+            .unwrap()
+            .try_capture_batch(later_batch_id, later_events.clone())
+            .unwrap();
+        wait_for_app(&mut app, Duration::from_secs(10), |app| {
+            app.unwritten_capture_batches.len() == 2
+        });
+        assert_eq!(app.unwritten_capture_batches[1].batch_id, later_batch_id);
+        assert_eq!(app.unwritten_capture_batches[1].events, later_events);
+        assert_eq!(
+            app.project_capacity_recovery.as_ref().unwrap().limit,
+            JournalStorageLimit::LineBytes
+        );
+        assert!(
+            !app.project_capacity_recovery
+                .as_ref()
+                .unwrap()
+                .global_capacity_stop
+        );
+        let later_line_state = capacity_writer_journal_read(
+            app.project_writer.as_mut().unwrap(),
+            Instant::now() + Duration::from_secs(10),
+        );
+        assert_eq!(later_line_state.state, durable_line_state);
+        drop(later_line_state);
+        assert_eq!(
+            capacity_writer_file_sha256(
+                app.project_writer.as_mut().unwrap(),
+                Instant::now() + Duration::from_secs(10)
+            ),
+            durable_line_hash
+        );
+
+        app.submit_project_edit(
+            EditCommand::StrokeVisibility {
+                targets: vec![prefix_target],
+                visible: false,
+            },
+            "Small edit after capture line stop",
+        );
+        wait_for_app_project_writer_idle(&mut app, Duration::from_secs(10));
+        assert!(
+            app.project_incomplete_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("line-size limit"))
+        );
+        assert!(
+            !app.project_capacity_recovery
+                .as_ref()
+                .unwrap()
+                .global_capacity_stop
+        );
+        let after_small_edit = capacity_writer_journal_read(
+            app.project_writer.as_mut().unwrap(),
+            Instant::now() + Duration::from_secs(10),
+        );
+        assert_eq!(
+            after_small_edit.state.last_sequence,
+            durable_line_state.last_sequence + 1
+        );
+        assert!(
+            after_small_edit
+                .state
+                .active_strokes
+                .contains_key(&line_target)
+        );
+        drop(after_small_edit);
+
+        app.finish_project_writer().unwrap();
+        drop(app);
+        let finalized = read_journal(&project_path)
+            .expect("raw line-cap failure remains readable after explicit test shutdown");
+        assert!(finalized.state.active_strokes.is_empty());
+        assert!(
+            finalized
+                .state
+                .stroke_interruptions
+                .iter()
+                .any(|interruption| interruption.target == line_target)
+        );
+        assert_eq!(
+            finalized.state.physical_samples.len(),
+            prefix_state.physical_samples.len()
+        );
+        assert!(!finalized.state.edit_actions.iter().any(|action| {
+            matches!(
+                &action.command,
+                EditCommand::StrokeVisibility {
+                    targets,
+                    visible: true
+                } if targets.contains(&line_target)
+            )
+        }));
+        let finalization = finalized
+            .state
+            .metadata_history
+            .iter()
+            .find(|entry| entry.metadata.key == "project-finalization")
+            .expect("line-cap recovery close must persist an explicit incomplete note");
+        assert!(finalization.metadata.value.contains("line-size limit"));
+        assert!(
+            finalization
+                .metadata
+                .value
+                .contains("no pen-up or commit synthesized")
+        );
     }
 
     fn wait_for_convert_completion(app: &mut ProbeApp, timeout: Duration) {
@@ -13827,5 +14723,1811 @@ mod f4_convert_mock_pipeline_tests {
         let persisted = read_journal(&project_path).unwrap();
         assert!(persisted.state.recognition_projections.is_empty());
         assert!(persisted.state.region_corrections.is_empty());
+    }
+
+    fn require_capacity_environment(name: &str, expected: &str) {
+        let actual = std::env::var(name)
+            .unwrap_or_else(|_| panic!("fixed project capacity proof requires {name}"));
+        assert_eq!(
+            actual, expected,
+            "fixed project capacity guard failed for {name}"
+        );
+    }
+
+    fn fixed_project_capacity_paths() -> (PathBuf, PathBuf) {
+        for (name, expected) in [
+            ("CI", "true"),
+            ("GITHUB_ACTIONS", "true"),
+            ("RUNNER_ENVIRONMENT", "github-hosted"),
+            ("RUNNER_OS", "Windows"),
+            ("RUNNER_ARCH", "X64"),
+            ("GITHUB_REPOSITORY", "Herzchens/LassoInk"),
+            ("GITHUB_EVENT_NAME", "pull_request"),
+            ("GITHUB_BASE_REF", "main"),
+            ("LASSOINK_CAPACITY_HEAD_REPOSITORY", "Herzchens/LassoInk"),
+            ("LASSOINK_RUN_PROJECT_CAPACITY_TESTS", "1"),
+        ] {
+            require_capacity_environment(name, expected);
+        }
+        let expected_head = std::env::var("LASSOINK_EXPECTED_HEAD_SHA")
+            .expect("exact capacity proof head SHA is required");
+        let actual_head = std::env::var("LASSOINK_ACTUAL_HEAD_SHA")
+            .expect("verified checkout head SHA is required");
+        assert_eq!(
+            expected_head, actual_head,
+            "capacity proof head SHA must match checkout"
+        );
+        assert_eq!(
+            expected_head.len(),
+            40,
+            "capacity proof head SHA must be full length"
+        );
+        assert!(expected_head.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let expected_ref =
+            std::env::var("LASSOINK_EXPECTED_HEAD_REF").expect("guarded PR head ref is required");
+        assert!(!expected_ref.trim().is_empty());
+        require_capacity_environment("GITHUB_HEAD_REF", &expected_ref);
+
+        let runner_temp = PathBuf::from(
+            std::env::var_os("RUNNER_TEMP").expect("explicit runner temp path is required"),
+        );
+        assert!(runner_temp.is_absolute());
+        let runner_temp = fs::canonicalize(runner_temp).expect("runner temp must exist");
+        let fixture = runner_temp.join("lassoink-project-capacity-full-data");
+        fs::create_dir(&fixture).expect("fixed capacity fixture directory must be new");
+        let proof = PathBuf::from(
+            std::env::var_os("LASSOINK_PROJECT_CAPACITY_PROOF_OUT")
+                .expect("numeric capacity proof output path is required"),
+        );
+        assert!(proof.is_absolute());
+        assert_eq!(
+            proof.file_name().and_then(|name| name.to_str()),
+            Some("lassoink-project-capacity-proof.json")
+        );
+        assert_eq!(
+            fs::canonicalize(proof.parent().expect("proof path needs a parent"))
+                .expect("proof parent must exist"),
+            runner_temp,
+            "capacity manifest must be directly under RUNNER_TEMP"
+        );
+        assert!(
+            !proof.exists(),
+            "capacity manifest must not overwrite an artifact"
+        );
+        (fixture, proof)
+    }
+
+    fn fixed_capacity_batch(
+        message_sequence: u64,
+        message_kind: PointerMessageKind,
+        pointer_id: u32,
+        first_frame_id: u32,
+        first_qpc_count: u64,
+        sample_count: usize,
+    ) -> DirectPenHistoryBatch {
+        crate::win32_pointer::synthetic_owned_direct_history_batch(
+            message_sequence,
+            message_kind,
+            pointer_id,
+            0xD129,
+            0xBEEF,
+            first_frame_id,
+            first_qpc_count,
+            u128::from(message_sequence).saturating_mul(1_000_000),
+            sample_count,
+        )
+    }
+
+    fn wait_for_capacity_capture_ack(
+        writer: &mut ProjectWriterHandle,
+        batch_id: u64,
+        deadline: Instant,
+    ) -> ProjectWriterAck {
+        loop {
+            if let Some(acknowledgement) = writer.drain_acks().into_iter().next() {
+                match &acknowledgement {
+                    ProjectWriterAck::CaptureCommitted {
+                        batch_id: acknowledged,
+                        ..
+                    }
+                    | ProjectWriterAck::CaptureFailed {
+                        batch_id: acknowledged,
+                        ..
+                    } if *acknowledged == batch_id => return acknowledgement,
+                    other => panic!("unexpected capacity writer ACK: {other:?}"),
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "capacity batch ACK deadline elapsed"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn wait_for_capacity_snapshot_ack(
+        writer: &mut ProjectWriterHandle,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        loop {
+            if let Some(acknowledgement) = writer.drain_acks().into_iter().next() {
+                match acknowledgement {
+                    ProjectWriterAck::SnapshotWritten(result) => return result,
+                    other => panic!("unexpected capacity snapshot ACK: {other:?}"),
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "capacity snapshot ACK deadline elapsed"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn capacity_writer_file_sha256(writer: &mut ProjectWriterHandle, deadline: Instant) -> String {
+        writer
+            .try_hash_journal_for_capacity_proof()
+            .expect("writer must accept a read-only SHA-256 query");
+        loop {
+            if let Some(acknowledgement) = writer.drain_acks().into_iter().next() {
+                return match acknowledgement {
+                    ProjectWriterAck::CapacityFileHash(Ok(hash)) => hash,
+                    ProjectWriterAck::CapacityFileHash(Err(error)) => {
+                        panic!("locked synthetic journal hash failed: {error}")
+                    }
+                    other => panic!("unexpected capacity hash ACK: {other:?}"),
+                };
+            }
+            assert!(
+                Instant::now() < deadline,
+                "capacity journal hash ACK deadline elapsed"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn capacity_writer_journal_read(
+        writer: &mut ProjectWriterHandle,
+        deadline: Instant,
+    ) -> JournalReadResult {
+        writer
+            .try_read_journal_for_capacity_proof()
+            .expect("writer must accept a read-only journal replay query");
+        loop {
+            if let Some(acknowledgement) = writer.drain_acks().into_iter().next() {
+                return match acknowledgement {
+                    ProjectWriterAck::CapacityJournalRead(Ok(journal)) => *journal,
+                    ProjectWriterAck::CapacityJournalRead(Err(error)) => {
+                        panic!("locked synthetic journal replay failed: {error}")
+                    }
+                    other => panic!("unexpected capacity journal read ACK: {other:?}"),
+                };
+            }
+            assert!(
+                Instant::now() < deadline,
+                "capacity journal read ACK deadline elapsed"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn capacity_writer_snapshot_replay(
+        writer: &mut ProjectWriterHandle,
+        snapshot_path: PathBuf,
+        deadline: Instant,
+    ) -> SnapshotReplayResult {
+        writer
+            .try_load_snapshot_for_capacity_proof(snapshot_path)
+            .expect("writer must accept a read-only snapshot replay query");
+        loop {
+            if let Some(acknowledgement) = writer.drain_acks().into_iter().next() {
+                return match acknowledgement {
+                    ProjectWriterAck::CapacitySnapshotRead(Ok(snapshot)) => *snapshot,
+                    ProjectWriterAck::CapacitySnapshotRead(Err(error)) => {
+                        panic!("locked snapshot-plus-tail replay failed: {error}")
+                    }
+                    other => panic!("unexpected capacity snapshot replay ACK: {other:?}"),
+                };
+            }
+            assert!(
+                Instant::now() < deadline,
+                "capacity snapshot replay ACK deadline elapsed"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn is_snapshot_byte_cap_error(error: &str) -> bool {
+        error.contains("snapshot") && error.contains("byte cap")
+    }
+
+    fn finish_capacity_writer(
+        writer: &mut ProjectWriterHandle,
+        incomplete_reason: Option<String>,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        writer
+            .try_start_finish(99_000_000, incomplete_reason)
+            .expect("bounded capacity writer must accept explicit Finish");
+        let mut finish_ack = None;
+        loop {
+            for acknowledgement in writer.drain_acks() {
+                match acknowledgement {
+                    ProjectWriterAck::Finished(result) => finish_ack = Some(result),
+                    other => panic!("unexpected ACK before capacity writer Finish: {other:?}"),
+                }
+            }
+            if let Some(joined) = writer.join_if_finished() {
+                let finished =
+                    finish_ack.expect("capacity writer exited without a real Finished ACK");
+                return finished.and(joined);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "capacity writer Finish deadline elapsed"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn capacity_file_sha256(path: &std::path::Path) -> String {
+        let mut file = fs::File::open(path).expect("synthetic journal must be readable");
+        let mut hash = Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let count = file
+                .read(&mut buffer)
+                .expect("synthetic journal read failed");
+            if count == 0 {
+                break;
+            }
+            hash.update(&buffer[..count]);
+        }
+        let digest: [u8; 32] = hash.finalize().into();
+        crate::export::hex_sha256(&digest).expect("format synthetic journal SHA-256")
+    }
+
+    fn capacity_line_statistics(path: &std::path::Path) -> (usize, usize, usize, usize, usize) {
+        let mut reader = BufReader::new(fs::File::open(path).expect("synthetic journal must open"));
+        let mut line = Vec::new();
+        assert!(reader.read_until(b'\n', &mut line).unwrap() > 0);
+        let header_bytes = line.len();
+        let mut sizes = Vec::new();
+        loop {
+            line.clear();
+            let count = reader.read_until(b'\n', &mut line).unwrap();
+            if count == 0 {
+                break;
+            }
+            sizes.push(count);
+        }
+        assert!(!sizes.is_empty());
+        sizes.sort_unstable();
+        let p95_index = (sizes.len() * 95).div_ceil(100).saturating_sub(1);
+        (
+            header_bytes,
+            sizes[0],
+            sizes[sizes.len() / 2],
+            sizes[p95_index],
+            *sizes.last().unwrap(),
+        )
+    }
+
+    fn capacity_percentile(values: &mut [f64], percentile: usize) -> f64 {
+        assert!(!values.is_empty());
+        values.sort_by(f64::total_cmp);
+        let index = (values.len() * percentile).div_ceil(100).saturating_sub(1);
+        values[index]
+    }
+
+    fn current_process_peak_working_set_bytes() -> Option<u64> {
+        use std::mem::{size_of, zeroed};
+        use windows_sys::Win32::System::{
+            ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+            Threading::GetCurrentProcess,
+        };
+
+        let counter_size = u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS>()).ok()?;
+        // SAFETY: PROCESS_MEMORY_COUNTERS is a repr(C) POD Win32 output buffer.
+        let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { zeroed() };
+        counters.cb = counter_size;
+        // SAFETY: GetCurrentProcess returns a non-owning process pseudo-handle;
+        // counters is a size-matched writable PROCESS_MEMORY_COUNTERS buffer.
+        if unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counter_size) } == 0 {
+            None
+        } else {
+            u64::try_from(counters.PeakWorkingSetSize).ok()
+        }
+    }
+
+    // Keep the emitted Direct batch inputs explicit at the converter boundary.
+    #[allow(clippy::too_many_arguments)]
+    fn capacity_capture_events(
+        tracker: &mut CanvasInputTracker,
+        journal_id: &str,
+        session_id: &str,
+        message_sequence: u64,
+        message_kind: PointerMessageKind,
+        first_frame_id: u32,
+        first_qpc_count: u64,
+        sample_count: usize,
+    ) -> Vec<DirectCaptureEvent> {
+        let batch = fixed_capacity_batch(
+            message_sequence,
+            message_kind,
+            29,
+            first_frame_id,
+            first_qpc_count,
+            sample_count,
+        );
+        let events = tracker
+            .direct_batch_to_events(
+                &batch,
+                journal_id,
+                session_id,
+                Some("f4-synthetic-config"),
+                StrokeViewFrame::default(),
+            )
+            .expect("fixed synthetic direct history must convert to owned capture events");
+        assert_eq!(direct_capture_sample_count(&events), sample_count);
+        for event in &events {
+            if let DirectCaptureEvent::PhysicalSample(sample) = event {
+                assert_eq!(sample.raw_payload.len(), 159);
+            }
+        }
+        events
+    }
+
+    fn submit_capacity_capture_batch(
+        writer: &mut ProjectWriterHandle,
+        batch_id: u64,
+        events: Vec<DirectCaptureEvent>,
+    ) -> (ProjectWriterAck, f64) {
+        let started = Instant::now();
+        writer
+            .try_capture_batch(batch_id, events)
+            .expect("fixed capacity batch must fit the drained writer queue");
+        let acknowledgement =
+            wait_for_capacity_capture_ack(writer, batch_id, started + Duration::from_secs(120));
+        (acknowledgement, started.elapsed().as_secs_f64() * 1000.0)
+    }
+
+    struct CapacityHistoryEmitter<'a> {
+        writer: &'a mut ProjectWriterHandle,
+        tracker: CanvasInputTracker,
+        journal_id: String,
+        session_id: String,
+        next_batch_id: u64,
+        next_message_sequence: u64,
+        next_frame_id: u32,
+        next_qpc_count: u64,
+        attempted_frames: u64,
+    }
+
+    impl<'a> CapacityHistoryEmitter<'a> {
+        fn new(writer: &'a mut ProjectWriterHandle, journal_id: &str, session_id: &str) -> Self {
+            Self {
+                writer,
+                tracker: CanvasInputTracker::default(),
+                journal_id: journal_id.to_owned(),
+                session_id: session_id.to_owned(),
+                next_batch_id: 1,
+                next_message_sequence: 1,
+                next_frame_id: 1000,
+                next_qpc_count: 10_000_000,
+                attempted_frames: 0,
+            }
+        }
+
+        fn make_events(
+            &mut self,
+            message_kind: PointerMessageKind,
+            sample_count: usize,
+        ) -> (u64, Vec<DirectCaptureEvent>) {
+            let batch_id = self.next_batch_id;
+            let events = capacity_capture_events(
+                &mut self.tracker,
+                &self.journal_id,
+                &self.session_id,
+                self.next_message_sequence,
+                message_kind,
+                self.next_frame_id,
+                self.next_qpc_count,
+                sample_count,
+            );
+            self.next_batch_id = self.next_batch_id.saturating_add(1);
+            self.next_message_sequence = self.next_message_sequence.saturating_add(1);
+            self.next_frame_id = self.next_frame_id.wrapping_add(sample_count as u32);
+            self.next_qpc_count = self.next_qpc_count.saturating_add(sample_count as u64);
+            self.attempted_frames = self.attempted_frames.saturating_add(sample_count as u64);
+            (batch_id, events)
+        }
+
+        fn submit(
+            &mut self,
+            batch_id: u64,
+            events: Vec<DirectCaptureEvent>,
+        ) -> (ProjectWriterAck, f64) {
+            submit_capacity_capture_batch(self.writer, batch_id, events)
+        }
+
+        fn send(
+            &mut self,
+            message_kind: PointerMessageKind,
+            sample_count: usize,
+        ) -> (u64, ProjectWriterAck, f64) {
+            let (batch_id, events) = self.make_events(message_kind, sample_count);
+            let (acknowledgement, latency_ms) = self.submit(batch_id, events);
+            (batch_id, acknowledgement, latency_ms)
+        }
+    }
+
+    // Each accumulator is an independently reported proof metric.
+    #[allow(clippy::too_many_arguments)]
+    fn account_capacity_records(
+        records: &[JournalRecord],
+        record_count: &mut u64,
+        sample_count: &mut u64,
+        raw_payload_bytes: &mut u64,
+        strokes_started: &mut u64,
+        strokes_committed: &mut u64,
+        last_source_sequence: &mut u64,
+        last_native_qpc: &mut u64,
+        last_message_sequence: &mut u64,
+        last_app_arrival_ns: &mut u128,
+        serialized_sample_sha256: &mut Sha256,
+    ) {
+        for record in records {
+            assert_eq!(record.sequence, (*record_count).saturating_add(1));
+            *record_count = record.sequence;
+            match &record.event {
+                JournalEvent::StrokeStarted { .. } => {
+                    *strokes_started += 1;
+                }
+                JournalEvent::PhysicalSample(sample) => {
+                    assert_eq!(sample.session_id, PANE_SCROLL_SESSION_ID);
+                    assert_eq!(sample.source_api, PROVISIONAL_DIRECT_SOURCE_API);
+                    assert_eq!(
+                        sample.source_device_id.as_deref(),
+                        Some("session-scoped-handle-D129")
+                    );
+                    assert_eq!(sample.pointer_id, Some(29));
+                    assert_eq!(sample.config_id.as_deref(), Some("f4-synthetic-config"));
+                    assert!(sample.source_sequence > *last_source_sequence);
+                    *last_source_sequence = sample.source_sequence;
+                    let message_sequence = u64::from_le_bytes(
+                        sample.raw_payload[112..120]
+                            .try_into()
+                            .expect("DWP3 message sequence field width is fixed"),
+                    );
+                    assert!(message_sequence >= *last_message_sequence);
+                    *last_message_sequence = message_sequence;
+                    assert!(sample.app_arrival_elapsed_ns >= *last_app_arrival_ns);
+                    *last_app_arrival_ns = sample.app_arrival_elapsed_ns;
+                    let qpc = sample
+                        .native_timestamp
+                        .as_ref()
+                        .expect("synthetic direct sample keeps QPC")
+                        .count_raw;
+                    assert!(qpc > *last_native_qpc);
+                    *last_native_qpc = qpc;
+                    let timestamp = sample.native_timestamp.as_ref().unwrap();
+                    assert_eq!(
+                        timestamp.clock_domain,
+                        "POINTER_INFO.PerformanceCount/QPC at OS message receipt"
+                    );
+                    assert_eq!(timestamp.units, "QPC ticks");
+                    assert_eq!(timestamp.frequency_hz, Some(10_000_000));
+                    let pressure = sample
+                        .pressure
+                        .as_ref()
+                        .expect("pressure mask is synthetic-valid");
+                    assert_eq!(pressure.representation, "POINTER_PEN_INFO.pressure");
+                    assert_eq!(pressure.units, "Windows-normalized-raw-units");
+                    assert_eq!(pressure.value_raw, 512);
+                    assert_eq!(pressure.mask_raw, Some(1));
+                    assert_eq!(pressure.minimum_raw, Some(0));
+                    assert_eq!(pressure.maximum_raw, Some(1024));
+                    assert_eq!(sample.button_state_raw, None);
+                    assert_eq!(sample.tilt_x_raw, None);
+                    assert_eq!(sample.tilt_y_raw, None);
+                    assert_eq!(sample.rotation_raw, None);
+                    assert_eq!(sample.raw_payload.len(), 159);
+                    assert_eq!(&sample.raw_payload[..4], b"DWP3");
+                    let encoded_frame_id = u32::from_le_bytes(
+                        sample.raw_payload[20..24]
+                            .try_into()
+                            .expect("DWP3 frame ID field width is fixed"),
+                    );
+                    assert_eq!(u64::from(encoded_frame_id), sample.source_sequence);
+                    let encoded_qpc = u64::from_le_bytes(
+                        sample.raw_payload[64..72]
+                            .try_into()
+                            .expect("DWP3 QPC field width is fixed"),
+                    );
+                    assert_eq!(encoded_qpc, qpc);
+                    let position = sample.position.as_ref().unwrap();
+                    assert_eq!(
+                        position.x_raw,
+                        i64::from(i32::from_le_bytes(
+                            sample.raw_payload[48..52]
+                                .try_into()
+                                .expect("DWP3 x field width is fixed"),
+                        ))
+                    );
+                    assert_eq!(
+                        position.y_raw,
+                        i64::from(i32::from_le_bytes(
+                            sample.raw_payload[52..56]
+                                .try_into()
+                                .expect("DWP3 y field width is fixed"),
+                        ))
+                    );
+                    assert_eq!(
+                        u64::from(u32::from_le_bytes(
+                            sample.raw_payload[96..100]
+                                .try_into()
+                                .expect("DWP3 pressure field width is fixed"),
+                        )),
+                        pressure.value_raw
+                    );
+                    serialized_sample_sha256.update(
+                        journal::encode_record_for_capacity_proof(record).expect(
+                            "ACK sample must serialize with the production journal encoder",
+                        ),
+                    );
+                    *sample_count += 1;
+                    *raw_payload_bytes += sample.raw_payload.len() as u64;
+                }
+                JournalEvent::EditAction {
+                    command: EditCommand::StrokeVisibility { visible: true, .. },
+                    ..
+                } => {
+                    *strokes_committed += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn assert_capacity_history_indices(
+        records: &[JournalRecord],
+        expected_samples: usize,
+        complete_history: bool,
+    ) {
+        let mut current_message_sequence = None;
+        let mut expected_chronological_index = 0u32;
+        let mut current_history_count = 0u32;
+        let mut samples_seen = 0usize;
+        for record in records {
+            let JournalEvent::PhysicalSample(sample) = &record.event else {
+                continue;
+            };
+            let raw = &sample.raw_payload;
+            assert_eq!(&raw[..4], b"DWP3");
+            let history_index = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+            let chronological_index = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+            let history_count = u32::from_le_bytes(raw[76..80].try_into().unwrap());
+            let message_sequence = u64::from_le_bytes(raw[112..120].try_into().unwrap());
+            let message_id = u32::from_le_bytes(raw[120..124].try_into().unwrap());
+            let batch_history_count = u32::from_le_bytes(raw[146..150].try_into().unwrap());
+            assert!(matches!(
+                message_id,
+                windows_sys::Win32::UI::WindowsAndMessaging::WM_POINTERDOWN
+                    | windows_sys::Win32::UI::WindowsAndMessaging::WM_POINTERUPDATE
+                    | windows_sys::Win32::UI::WindowsAndMessaging::WM_POINTERUP
+            ));
+            assert_eq!(history_count, batch_history_count);
+            assert!(history_count > 0);
+            assert_eq!(history_index + chronological_index, history_count - 1);
+            if current_message_sequence != Some(message_sequence) {
+                if current_message_sequence.is_some() {
+                    assert_eq!(expected_chronological_index, current_history_count);
+                }
+                current_message_sequence = Some(message_sequence);
+                expected_chronological_index = 0;
+                current_history_count = history_count;
+            }
+            assert_eq!(history_count, current_history_count);
+            assert_eq!(chronological_index, expected_chronological_index);
+            expected_chronological_index += 1;
+            samples_seen += 1;
+        }
+        assert_eq!(samples_seen, expected_samples);
+        if complete_history && samples_seen > 0 {
+            assert_eq!(expected_chronological_index, current_history_count);
+        }
+    }
+
+    fn update_capacity_checkpoints(
+        journal_path: &std::path::Path,
+        started: Instant,
+        record_count: u64,
+        targets: &[u64],
+        next_target: &mut usize,
+        checkpoints: &mut Vec<Vec<u64>>,
+    ) {
+        while *next_target < targets.len() && record_count >= targets[*next_target] {
+            let bytes = fs::metadata(journal_path)
+                .expect("capacity checkpoint journal metadata must be readable")
+                .len();
+            checkpoints.push(vec![
+                record_count,
+                bytes,
+                started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+            ]);
+            *next_target += 1;
+        }
+    }
+
+    fn update_byte_capacity_checkpoints(
+        journal_path: &std::path::Path,
+        started: Instant,
+        record_count: u64,
+        targets: &[u64],
+        next_target: &mut usize,
+        checkpoints: &mut Vec<Vec<u64>>,
+    ) {
+        let bytes = fs::metadata(journal_path)
+            .expect("byte-cap checkpoint journal metadata must be readable")
+            .len();
+        while *next_target < targets.len() && bytes >= targets[*next_target] {
+            checkpoints.push(vec![
+                record_count,
+                bytes,
+                started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+            ]);
+            *next_target += 1;
+        }
+    }
+
+    fn apply_worst_case_payload(events: &mut [DirectCaptureEvent]) {
+        for event in events {
+            if let DirectCaptureEvent::PhysicalSample(sample) = event {
+                let seed = sample.source_sequence as u8;
+                let mut payload = Vec::with_capacity(journal::MAX_RAW_PAYLOAD_BYTES);
+                for index in 0..journal::MAX_RAW_PAYLOAD_BYTES {
+                    payload.push(seed.wrapping_add(index as u8));
+                }
+                sample.raw_payload = payload;
+                assert_eq!(sample.raw_payload.len(), journal::MAX_RAW_PAYLOAD_BYTES);
+            }
+        }
+    }
+
+    fn wait_for_app_capacity_recovery(app: &mut ProbeApp, deadline: Instant) {
+        loop {
+            app.drain_project_writer_acks();
+            if app.project_capacity_recovery.is_some() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "app did not enter cap recovery after ACK"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn complete_test_capacity_close(app: &mut ProbeApp, deadline: Instant) {
+        assert_eq!(app.close_state, CloseState::Draining);
+        let finalization_reason = app.project_finalization_reason();
+        let arrival_ns = app.app_clock_origin.elapsed().as_nanos();
+        app.project_writer
+            .as_mut()
+            .expect("confirmed close retains the project writer")
+            .try_start_finish(arrival_ns, finalization_reason)
+            .expect("confirmed close must enqueue a real Finish command");
+        app.close_state = CloseState::FinishingProject;
+        let joined = loop {
+            app.drain_project_writer_acks();
+            if let Some(joined) = app
+                .project_writer
+                .as_mut()
+                .and_then(ProjectWriterHandle::join_if_finished)
+            {
+                break joined;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "confirmed close Finish deadline elapsed"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        app.drain_project_writer_acks();
+        app.complete_async_project_close(joined);
+    }
+
+    #[test]
+    #[ignore = "full synthetic direct-input project capacity proof; run only on guarded hosted Windows"]
+    fn practical_direct_project_capacity_hosted_windows() {
+        const PROOF_DEADLINE: Duration = Duration::from_secs(25 * 60);
+        const PROCESS_MEMORY_BUDGET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+        let proof_started = Instant::now();
+        let proof_deadline = proof_started + PROOF_DEADLINE;
+        let (fixture_root, proof_path) = fixed_project_capacity_paths();
+        let _cleanup = SenocrExportTempDirectory(fixture_root.clone());
+        let journal_id = "synthetic-capacity-direct-v2";
+        let session_id = PANE_SCROLL_SESSION_ID;
+        let journal_path = fixture_root.join("direct-record-cap.inkj");
+        let snapshot_path = default_snapshot_path(&journal_path);
+        let journal_writer = JournalWriter::create(
+            journal_path.clone(),
+            JournalHeader {
+                journal_id: journal_id.to_owned(),
+                session_id: session_id.to_owned(),
+                config_id: Some("f4-synthetic-config".to_owned()),
+                device_model_declared: None,
+                tilt_supported_declared: Some(false),
+            },
+        )
+        .expect("synthetic direct journal must be new");
+        let mut writer = ProjectWriterHandle::spawn(journal_writer)
+            .expect("synthetic direct project writer must start");
+        let mut emitter = CapacityHistoryEmitter::new(&mut writer, journal_id, session_id);
+        let checkpoint_targets = [
+            (journal::MAX_JOURNAL_RECORDS / 4) as u64,
+            (journal::MAX_JOURNAL_RECORDS / 2) as u64,
+            (journal::MAX_JOURNAL_RECORDS * 3 / 4) as u64,
+            journal::MAX_JOURNAL_RECORDS as u64,
+        ];
+        let mut checkpoint_index = 0;
+        let mut checkpoints = Vec::<Vec<u64>>::new();
+        let mut successful_ack_latency_ms = Vec::with_capacity(6_000);
+        let mut failed_ack_latency_ms = Vec::with_capacity(4);
+        let mut record_count = 0u64;
+        let mut durable_sample_count = 0u64;
+        let mut direct_payload_bytes = 0u64;
+        let mut strokes_started = 0u64;
+        let mut strokes_committed = 0u64;
+        let mut last_source_sequence = 0u64;
+        let mut last_native_qpc = 0u64;
+        let mut last_message_sequence = 0u64;
+        let mut last_app_arrival_ns = 0u128;
+        let mut serialized_ack_sample_sha256 = Sha256::new();
+        macro_rules! account_records {
+            ($records:expr) => {{
+                account_capacity_records(
+                    $records,
+                    &mut record_count,
+                    &mut durable_sample_count,
+                    &mut direct_payload_bytes,
+                    &mut strokes_started,
+                    &mut strokes_committed,
+                    &mut last_source_sequence,
+                    &mut last_native_qpc,
+                    &mut last_message_sequence,
+                    &mut last_app_arrival_ns,
+                    &mut serialized_ack_sample_sha256,
+                );
+                update_capacity_checkpoints(
+                    &journal_path,
+                    proof_started,
+                    record_count,
+                    &checkpoint_targets,
+                    &mut checkpoint_index,
+                    &mut checkpoints,
+                );
+            }};
+        }
+
+        for _ in 0..1_984 {
+            for (kind, sample_count) in [
+                (PointerMessageKind::Down, 1),
+                (PointerMessageKind::Update, 62),
+                (PointerMessageKind::Up, 1),
+            ] {
+                assert!(Instant::now() < proof_deadline);
+                let (batch_id, acknowledgement, latency_ms) = emitter.send(kind, sample_count);
+                let records = match acknowledgement {
+                    ProjectWriterAck::CaptureCommitted {
+                        batch_id: acknowledged,
+                        records,
+                    } => {
+                        assert_eq!(acknowledged, batch_id);
+                        records
+                    }
+                    ProjectWriterAck::CaptureFailed { error, .. } => {
+                        panic!("typical direct sample batch failed early: {error}")
+                    }
+                    other => panic!("unexpected typical capture ACK: {other:?}"),
+                };
+                assert_capacity_history_indices(&records, sample_count, true);
+                successful_ack_latency_ms.push(latency_ms);
+                account_records!(&records);
+            }
+        }
+
+        for (kind, sample_count) in [
+            (PointerMessageKind::Down, 1),
+            (PointerMessageKind::Update, 124),
+            (PointerMessageKind::Update, 1),
+        ] {
+            assert!(Instant::now() < proof_deadline);
+            let (batch_id, acknowledgement, latency_ms) = emitter.send(kind, sample_count);
+            let records = match acknowledgement {
+                ProjectWriterAck::CaptureCommitted {
+                    batch_id: acknowledged,
+                    records,
+                } => {
+                    assert_eq!(acknowledged, batch_id);
+                    records
+                }
+                ProjectWriterAck::CaptureFailed { error, .. } => {
+                    panic!("record-cap prefix batch failed before the boundary: {error}")
+                }
+                other => panic!("unexpected record-cap prefix ACK: {other:?}"),
+            };
+            assert_capacity_history_indices(&records, sample_count, true);
+            successful_ack_latency_ms.push(latency_ms);
+            account_records!(&records);
+        }
+        assert_eq!(record_count, journal::MAX_JOURNAL_RECORDS as u64 - 1);
+        assert_eq!(durable_sample_count, 127_102);
+        assert_eq!(strokes_started, 1_985);
+        assert_eq!(strokes_committed, 1_984);
+        let snapshot_prefix_journal_bytes = fs::metadata(&journal_path).unwrap().len();
+
+        emitter
+            .writer
+            .try_write_snapshot_for_capacity_proof(snapshot_path.clone())
+            .expect("writer must accept a read-only snapshot checkpoint");
+        wait_for_capacity_snapshot_ack(emitter.writer, proof_deadline)
+            .expect("record-cap snapshot must fit its fixed bound");
+        let snapshot_file_bytes = fs::metadata(&snapshot_path)
+            .expect("snapshot must be written under the owned fixture")
+            .len();
+        assert!(
+            snapshot_prefix_journal_bytes.saturating_add(snapshot_file_bytes)
+                <= 2 * journal::MAX_JOURNAL_BYTES,
+            "record-cap journal plus snapshot exceeded the fixture disk budget"
+        );
+
+        let (up_batch_id, up_events) = emitter.make_events(PointerMessageKind::Up, 2);
+        assert_eq!(
+            up_events.len(),
+            3,
+            "two Up history samples plus a real commit request"
+        );
+        let expected_up_suffix = up_events[1..].to_vec();
+        let up_started = Instant::now();
+        emitter
+            .writer
+            .try_capture_batch(up_batch_id, up_events)
+            .expect("record-cap Up batch must enter the bounded queue");
+        let (queued_down_id, queued_down_events) = emitter.make_events(PointerMessageKind::Down, 1);
+        let expected_queued_down = queued_down_events.clone();
+        let queued_down_started = Instant::now();
+        emitter
+            .writer
+            .try_capture_batch(queued_down_id, queued_down_events)
+            .expect("accepted queued Down must remain available for a rejected ACK");
+        let mut up_failure_seen = false;
+        let mut queued_down_failure_seen = false;
+        while !up_failure_seen || !queued_down_failure_seen {
+            for acknowledgement in emitter.writer.drain_acks() {
+                match acknowledgement {
+                    ProjectWriterAck::CaptureFailed {
+                        batch_id,
+                        records,
+                        unwritten_events,
+                        storage_limit,
+                        writer_poisoned,
+                        error,
+                    } if batch_id == up_batch_id => {
+                        assert_eq!(storage_limit, Some(JournalStorageLimit::RecordCount));
+                        assert!(!writer_poisoned);
+                        assert!(error.contains("journal record cap reached"));
+                        assert_eq!(unwritten_events, expected_up_suffix);
+                        assert_eq!(records.len(), 1);
+                        assert_capacity_history_indices(&records, 1, false);
+                        assert!(matches!(records[0].event, JournalEvent::PhysicalSample(_)));
+                        account_records!(&records);
+                        failed_ack_latency_ms.push(up_started.elapsed().as_secs_f64() * 1000.0);
+                        up_failure_seen = true;
+                    }
+                    ProjectWriterAck::CaptureFailed {
+                        batch_id,
+                        records,
+                        unwritten_events,
+                        storage_limit,
+                        writer_poisoned,
+                        ..
+                    } if batch_id == queued_down_id => {
+                        assert!(records.is_empty());
+                        assert_eq!(unwritten_events, expected_queued_down);
+                        assert_eq!(storage_limit, Some(JournalStorageLimit::RecordCount));
+                        assert!(!writer_poisoned);
+                        failed_ack_latency_ms
+                            .push(queued_down_started.elapsed().as_secs_f64() * 1000.0);
+                        queued_down_failure_seen = true;
+                    }
+                    other => panic!("unexpected record-cap failure ACK: {other:?}"),
+                }
+            }
+            assert!(
+                Instant::now() < proof_deadline,
+                "record-cap failure ACK deadline elapsed"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(record_count, journal::MAX_JOURNAL_RECORDS as u64);
+        let record_cap_prefix_bytes = fs::metadata(&journal_path).unwrap().len();
+        let record_cap_prefix_sha256 = capacity_writer_file_sha256(emitter.writer, proof_deadline);
+        assert_eq!(
+            fs::metadata(&journal_path).unwrap().len(),
+            record_cap_prefix_bytes
+        );
+        assert_eq!(
+            capacity_writer_file_sha256(emitter.writer, proof_deadline),
+            record_cap_prefix_sha256
+        );
+        let record_cap_attempted_frames = emitter.attempted_frames;
+        let record_cap_batch_count = emitter.next_batch_id - 1;
+        let record_finish = finish_capacity_writer(
+            emitter.writer,
+            Some("synthetic record-cap prefix remains incomplete".to_owned()),
+            proof_deadline,
+        );
+        assert!(
+            record_finish.is_err(),
+            "full record cap must not report finalization success"
+        );
+        drop(emitter);
+        assert_eq!(
+            fs::metadata(&journal_path).unwrap().len(),
+            record_cap_prefix_bytes
+        );
+        assert_eq!(
+            capacity_file_sha256(&journal_path),
+            record_cap_prefix_sha256
+        );
+
+        let full_replay_started = Instant::now();
+        let full_replay = read_journal(&journal_path).expect("record-cap prefix must replay");
+        let full_replay_ms = full_replay_started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(full_replay.records.len(), journal::MAX_JOURNAL_RECORDS);
+        assert_eq!(
+            full_replay.state.last_sequence,
+            journal::MAX_JOURNAL_RECORDS as u64
+        );
+        assert_eq!(full_replay.state.physical_samples.len(), 127_103);
+        assert_eq!(full_replay.state.active_strokes.len(), 1);
+        assert!(!full_replay.recovery.truncated_final_record);
+        let mut replayed_sample_sha256 = Sha256::new();
+        for record in &full_replay.records {
+            if matches!(&record.event, JournalEvent::PhysicalSample(_)) {
+                replayed_sample_sha256.update(
+                    journal::encode_record_for_capacity_proof(record).expect(
+                        "replayed sample must serialize with the production journal encoder",
+                    ),
+                );
+            }
+        }
+        let ack_sample_digest: [u8; 32] = serialized_ack_sample_sha256.clone().finalize().into();
+        let ack_sample_sha256 =
+            crate::export::hex_sha256(&ack_sample_digest).expect("format ACK sample SHA-256");
+        let replayed_sample_digest: [u8; 32] = replayed_sample_sha256.finalize().into();
+        let replayed_sample_sha256 = crate::export::hex_sha256(&replayed_sample_digest)
+            .expect("format replayed sample SHA-256");
+        assert_eq!(ack_sample_sha256, replayed_sample_sha256);
+
+        let snapshot_tail_started = Instant::now();
+        let snapshot_tail = load_with_snapshot(&journal_path, &snapshot_path)
+            .expect("record-cap snapshot plus tail must validate");
+        let snapshot_tail_validation_ms = snapshot_tail_started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(snapshot_tail.disposition, SnapshotDisposition::Used);
+        assert_eq!(snapshot_tail.replayed_tail_records, 1);
+        assert_eq!(snapshot_tail.state, full_replay.state);
+        assert!(!snapshot_tail.recovery.truncated_final_record);
+        drop(snapshot_tail);
+
+        {
+            let mut torn = fs::OpenOptions::new()
+                .append(true)
+                .open(&journal_path)
+                .expect("full record-cap journal must open for the synthetic torn-tail case");
+            torn.write_all(b"synthetic-torn-final-tail").unwrap();
+            torn.sync_all().unwrap();
+        }
+        let torn_read = read_journal(&journal_path).expect("torn tail retains a readable prefix");
+        assert!(torn_read.recovery.truncated_final_record);
+        assert_eq!(torn_read.state, full_replay.state);
+        drop(torn_read);
+        let torn_snapshot = load_with_snapshot(&journal_path, &snapshot_path)
+            .expect("snapshot loader must validate the torn tail prefix");
+        assert_eq!(torn_snapshot.disposition, SnapshotDisposition::Used);
+        assert_eq!(torn_snapshot.replayed_tail_records, 1);
+        assert!(torn_snapshot.recovery.truncated_final_record);
+        assert_eq!(torn_snapshot.state, full_replay.state);
+        drop(torn_snapshot);
+        let mut recovered_writer = JournalWriter::open_append(journal_path.clone())
+            .expect("append open must recover the fixed torn final tail");
+        assert!(recovered_writer.recovered_truncated_final_record());
+        recovered_writer.flush().unwrap();
+        drop(recovered_writer);
+        let recovered_read = read_journal(&journal_path).expect("recovered prefix must reread");
+        assert!(!recovered_read.recovery.truncated_final_record);
+        assert_eq!(recovered_read.state, full_replay.state);
+        drop(recovered_read);
+        let durable_record_prefix_sha256 = capacity_file_sha256(&journal_path);
+        assert_eq!(durable_record_prefix_sha256, record_cap_prefix_sha256);
+        let full_record_count = full_replay.records.len();
+        drop(full_replay);
+
+        let app_writer = ProjectWriterHandle::spawn(
+            JournalWriter::open_append(journal_path.clone())
+                .expect("cap-full durable prefix must reopen for the controller recovery case"),
+        )
+        .unwrap();
+        let mut app = make_test_app(
+            journal_path.clone(),
+            journal_id.to_owned(),
+            session_id.to_owned(),
+            app_writer,
+            None,
+            CanvasScene::default(),
+            Instant::now(),
+        );
+        app.client_size = Some((1280, 720));
+        app.canvas_origin = Some(CanvasOrigin {
+            x_screen_px: 0,
+            y_screen_px: 0,
+        });
+        let (correction_session, _, _, draft_text) = scroll_state_correction_session(journal_id);
+        app.correction_session = Some(correction_session);
+        let diagnostics_path = fixture_root.join("capacity-recovery-session.tsv");
+        app.session_writer = Some(
+            SessionWriter::create(diagnostics_path.clone(), &std::collections::BTreeMap::new())
+                .expect("synthetic diagnostics file must be available"),
+        );
+        app.session_path = Some(diagnostics_path);
+        app.project_window_launch_override = Some(Vec::new());
+
+        let down = fixed_capacity_batch(1, PointerMessageKind::Down, 29, 1_000_000, 50_000_000, 1);
+        app.probe_state
+            .borrow_mut()
+            .record(ProbeRecord::DirectPenHistory(down));
+        app.process_pending_project_capture();
+        wait_for_app_capacity_recovery(&mut app, proof_deadline);
+        assert_eq!(app.direct_input_tracker.active_stroke_count(), 1);
+        assert!(!app.direct_ui_pointer_owners.has_active_non_canvas_contact());
+        assert_eq!(app.unwritten_capture_batches.len(), 1);
+        assert_eq!(
+            direct_capture_sample_count(&app.unwritten_capture_batches[0].events),
+            1
+        );
+        assert_eq!(app.probe_state.borrow().pending_records().len(), 1);
+        app.process_pending_project_capture();
+        assert_eq!(app.probe_state.borrow().pending_records().len(), 1);
+
+        app.project_capacity_close_choice_override = Some(project_dialog::CloseChoice::Cancel);
+        app.request_close();
+        assert_eq!(app.close_state, CloseState::Open);
+        assert!(app.project_incomplete_reason.is_some());
+        assert!(app.correction_session.as_ref().unwrap().is_dirty());
+        assert!(
+            app.correction_session
+                .as_ref()
+                .unwrap()
+                .text()
+                .contains(&draft_text)
+        );
+        assert_eq!(app.unwritten_capture_batches.len(), 1);
+        assert_eq!(app.probe_state.borrow().pending_records().len(), 1);
+
+        app.dispatch_pane_action(CorrectionPaneAction::NewProject);
+        app.dispatch_pane_action(CorrectionPaneAction::OpenProject);
+        assert_eq!(app.project_window_launch_override, Some(vec![false, true]));
+
+        let stopped_capacity = app.project_capacity_recovery.take().unwrap();
+        assert_eq!(
+            app.owned_modal_preflight(true),
+            Err(OwnedModalError::ActiveInteraction),
+            "healthy active capture must keep the ordinary owned-modal guard"
+        );
+        app.project_capacity_recovery = Some(stopped_capacity);
+        assert!(app.owned_modal_preflight(true).unwrap());
+
+        app.project_capacity_close_choice_override = Some(project_dialog::CloseChoice::Save);
+        app.request_close();
+        let save_deadline = Instant::now() + Duration::from_secs(30);
+        while (app.pending_correction.is_some() || app.close_state != CloseState::Open)
+            && Instant::now() < save_deadline
+        {
+            app.drain_project_writer_acks();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(app.pending_correction.is_none());
+        assert_eq!(app.close_state, CloseState::Open);
+        assert!(app.correction_session.as_ref().unwrap().is_dirty());
+        assert!(app.correction_panel_status.contains("not saved"));
+        assert!(app.correction_panel_status.contains("copy"));
+        assert_eq!(app.unwritten_capture_batches.len(), 1);
+        assert_eq!(
+            app.probe_state.borrow().pending_records().len(),
+            1,
+            "a failed correction Save must leave unpersisted raw probe rows in memory"
+        );
+
+        assert!(app.flush_pending_records());
+        assert!(app.probe_state.borrow().pending_records().is_empty());
+        assert_eq!(app.unwritten_capture_batches.len(), 1);
+        assert_eq!(
+            direct_capture_sample_count(&app.unwritten_capture_batches[0].events),
+            1
+        );
+
+        app.project_capacity_close_choice_override = Some(project_dialog::CloseChoice::Discard);
+        app.request_close();
+        assert_eq!(app.close_state, CloseState::Draining);
+        assert!(!app.correction_session.as_ref().unwrap().is_dirty());
+        assert_eq!(app.unwritten_capture_batches.len(), 1);
+        complete_test_capacity_close(&mut app, proof_deadline);
+        assert_eq!(app.close_state, CloseState::Complete);
+        assert!(
+            app.startup_error
+                .as_ref()
+                .is_some_and(|error| error.contains("project journal remains partial"))
+        );
+        drop(app);
+        assert_eq!(
+            capacity_file_sha256(&journal_path),
+            durable_record_prefix_sha256
+        );
+        let after_close = read_journal(&journal_path)
+            .expect("explicit incomplete close must leave the durable prefix readable");
+        assert_eq!(after_close.records.len(), full_record_count);
+        assert_eq!(
+            after_close.state.last_sequence,
+            journal::MAX_JOURNAL_RECORDS as u64
+        );
+        assert_eq!(after_close.state.active_strokes.len(), 1);
+        assert!(
+            !after_close
+                .state
+                .metadata_history
+                .iter()
+                .any(|entry| { entry.metadata.key == "project-finalization" })
+        );
+        assert_eq!(
+            capacity_file_sha256(&journal_path),
+            durable_record_prefix_sha256
+        );
+        drop(after_close);
+
+        let (header_bytes, min_line_bytes, median_line_bytes, p95_line_bytes, max_line_bytes) =
+            capacity_line_statistics(&journal_path);
+        assert!(max_line_bytes <= journal::MAX_JOURNAL_LINE_BYTES);
+        assert_eq!(record_count, journal::MAX_JOURNAL_RECORDS as u64);
+        assert_eq!(durable_sample_count, 127_103);
+        assert_eq!(direct_payload_bytes, durable_sample_count * 159);
+        assert_eq!(strokes_started, 1_985);
+        assert_eq!(strokes_committed, 1_984);
+        assert_eq!(successful_ack_latency_ms.len(), 5_955);
+        assert_eq!(failed_ack_latency_ms.len(), 2);
+
+        assert_eq!(checkpoints.len(), 4);
+        assert!(checkpoints.windows(2).all(|pair| pair[0][0] < pair[1][0]));
+        assert_eq!(
+            checkpoints.last().unwrap()[0],
+            journal::MAX_JOURNAL_RECORDS as u64
+        );
+        assert!(snapshot_file_bytes > 0);
+        assert!(Instant::now() < proof_deadline);
+
+        let record_cap_journal_bytes = fs::metadata(&journal_path).unwrap().len();
+        assert!(record_cap_journal_bytes <= journal::MAX_JOURNAL_BYTES);
+        assert!(
+            record_cap_journal_bytes.saturating_add(snapshot_file_bytes)
+                <= 2 * journal::MAX_JOURNAL_BYTES,
+            "record-cap journal plus snapshot exceeded the fixture disk budget"
+        );
+        fs::remove_file(&snapshot_path).unwrap();
+        fs::remove_file(&journal_path).unwrap();
+
+        // Worst-case raw payload is measured in a separate journal and never
+        // mixed into the practical 159-byte direct-marshalling profile above.
+        let byte_journal_path = fixture_root.join("worst-case-byte-cap.inkj");
+        let byte_journal_writer = JournalWriter::create(
+            byte_journal_path.clone(),
+            JournalHeader {
+                journal_id: "synthetic-capacity-byte-boundary".to_owned(),
+                session_id: session_id.to_owned(),
+                config_id: Some("f4-synthetic-config".to_owned()),
+                device_model_declared: None,
+                tilt_supported_declared: Some(false),
+            },
+        )
+        .unwrap();
+        let mut byte_writer = ProjectWriterHandle::spawn(byte_journal_writer).unwrap();
+        let byte_checkpoint_targets = [
+            journal::MAX_JOURNAL_BYTES / 4,
+            journal::MAX_JOURNAL_BYTES / 2,
+            journal::MAX_JOURNAL_BYTES * 3 / 4,
+            journal::MAX_JOURNAL_BYTES * 7 / 8,
+            journal::MAX_JOURNAL_BYTES - journal::MAX_JOURNAL_LINE_BYTES as u64,
+        ];
+        let mut byte_checkpoint_index = 0;
+        let mut byte_checkpoints = Vec::<Vec<u64>>::new();
+        let byte_workload_started = Instant::now();
+        let mut byte_emitter = CapacityHistoryEmitter::new(
+            &mut byte_writer,
+            "synthetic-capacity-byte-boundary",
+            session_id,
+        );
+        let (down_batch_id, mut down_events) =
+            byte_emitter.make_events(PointerMessageKind::Down, 1);
+        apply_worst_case_payload(&mut down_events);
+        let (down_ack, _down_ack_latency_ms) = byte_emitter.submit(down_batch_id, down_events);
+        let mut byte_successful_records = 0u64;
+        let mut byte_successful_samples = 0u64;
+        match down_ack {
+            ProjectWriterAck::CaptureCommitted {
+                batch_id: acknowledged,
+                records,
+            } => {
+                assert_eq!(acknowledged, down_batch_id);
+                byte_successful_records += records.len() as u64;
+                byte_successful_samples += records
+                    .iter()
+                    .filter(|record| matches!(&record.event, JournalEvent::PhysicalSample(_)))
+                    .count() as u64;
+                update_byte_capacity_checkpoints(
+                    &byte_journal_path,
+                    byte_workload_started,
+                    byte_successful_records,
+                    &byte_checkpoint_targets,
+                    &mut byte_checkpoint_index,
+                    &mut byte_checkpoints,
+                );
+            }
+            ProjectWriterAck::CaptureFailed { error, .. } => {
+                panic!("worst-case Down batch failed before the byte boundary: {error}")
+            }
+            other => panic!("unexpected worst-case Down ACK: {other:?}"),
+        }
+        let mut byte_update_batches = 0u64;
+        let byte_snapshot_checkpoint_target = journal::MAX_JOURNAL_BYTES * 7 / 8;
+        let mut byte_snapshot_checkpoint_done = false;
+        let mut byte_snapshot_prefix_records = 0u64;
+        let mut byte_snapshot_prefix_samples = 0u64;
+        let mut byte_snapshot_prefix_file_bytes = 0u64;
+        let mut byte_snapshot_file_bytes = 0u64;
+        let mut byte_snapshot_write_ms = 0.0;
+        let mut byte_snapshot_write_succeeded = false;
+        let mut byte_snapshot_write_limit_rejected = false;
+        let mut byte_snapshot_tail_sample: Option<PhysicalSample> = None;
+        let mut byte_snapshot_tail_batch_id = 0u64;
+        let mut byte_snapshot_tail_ack_latency_ms = 0.0;
+        let mut byte_snapshot_load_ms = 0.0;
+        let mut byte_snapshot_load_disposition_code = 0u8;
+        let mut byte_snapshot_tail_records_replayed = 0usize;
+        let mut byte_snapshot_fallback_used = false;
+        let (
+            byte_cap_trigger_bytes,
+            byte_cap_prefix_sha256,
+            byte_cap_failed_samples,
+            byte_cap_failure_latency_ms,
+        ) = loop {
+            assert!(Instant::now() < proof_deadline);
+            assert!(byte_update_batches < (journal::MAX_JOURNAL_RECORDS / 256) as u64);
+            let (batch_id, mut events) = byte_emitter.make_events(PointerMessageKind::Update, 256);
+            apply_worst_case_payload(&mut events);
+            let (acknowledgement, latency_ms) = byte_emitter.submit(batch_id, events);
+            byte_update_batches += 1;
+            match acknowledgement {
+                ProjectWriterAck::CaptureCommitted {
+                    batch_id: acknowledged,
+                    records,
+                } => {
+                    assert_eq!(acknowledged, batch_id);
+                    byte_successful_records += records.len() as u64;
+                    byte_successful_samples += records
+                        .iter()
+                        .filter(|record| matches!(&record.event, JournalEvent::PhysicalSample(_)))
+                        .count() as u64;
+                    update_byte_capacity_checkpoints(
+                        &byte_journal_path,
+                        byte_workload_started,
+                        byte_successful_records,
+                        &byte_checkpoint_targets,
+                        &mut byte_checkpoint_index,
+                        &mut byte_checkpoints,
+                    );
+                }
+                ProjectWriterAck::CaptureFailed {
+                    batch_id: acknowledged,
+                    records,
+                    unwritten_events,
+                    storage_limit,
+                    writer_poisoned,
+                    ..
+                } => {
+                    assert_eq!(acknowledged, batch_id);
+                    assert_eq!(storage_limit, Some(JournalStorageLimit::FileBytes));
+                    assert!(!writer_poisoned);
+                    byte_successful_records += records.len() as u64;
+                    byte_successful_samples += records
+                        .iter()
+                        .filter(|record| matches!(&record.event, JournalEvent::PhysicalSample(_)))
+                        .count() as u64;
+                    update_byte_capacity_checkpoints(
+                        &byte_journal_path,
+                        byte_workload_started,
+                        byte_successful_records,
+                        &byte_checkpoint_targets,
+                        &mut byte_checkpoint_index,
+                        &mut byte_checkpoints,
+                    );
+                    let failed_samples = direct_capture_sample_count(&unwritten_events) as u64;
+                    let bytes = fs::metadata(&byte_journal_path).unwrap().len();
+                    assert!(bytes <= journal::MAX_JOURNAL_BYTES);
+                    let digest = capacity_writer_file_sha256(byte_emitter.writer, proof_deadline);
+                    break (bytes, digest, failed_samples, latency_ms);
+                }
+                other => panic!("unexpected worst-case byte-cap ACK: {other:?}"),
+            }
+
+            if !byte_snapshot_checkpoint_done
+                && fs::metadata(&byte_journal_path).unwrap().len()
+                    >= byte_snapshot_checkpoint_target
+            {
+                let prefix_replay =
+                    capacity_writer_journal_read(byte_emitter.writer, proof_deadline);
+                assert!(!prefix_replay.recovery.truncated_final_record);
+                byte_snapshot_prefix_records = prefix_replay.state.last_sequence;
+                byte_snapshot_prefix_samples =
+                    u64::try_from(prefix_replay.state.physical_samples.len()).unwrap();
+                assert_eq!(byte_snapshot_prefix_records, byte_successful_records);
+                assert_eq!(byte_snapshot_prefix_samples, byte_successful_samples);
+                assert_eq!(prefix_replay.state.active_strokes.len(), 1);
+                drop(prefix_replay);
+
+                byte_snapshot_prefix_file_bytes = fs::metadata(&byte_journal_path).unwrap().len();
+                assert!(
+                    byte_snapshot_prefix_file_bytes
+                        <= byte_snapshot_checkpoint_target
+                            .saturating_add(256 * journal::MAX_JOURNAL_LINE_BYTES as u64),
+                    "near-byte snapshot checkpoint must stay within one bounded Direct Update batch"
+                );
+                let byte_snapshot_prefix_hash =
+                    capacity_writer_file_sha256(byte_emitter.writer, proof_deadline);
+                let byte_snapshot_path = default_snapshot_path(&byte_journal_path);
+                assert!(!byte_snapshot_path.exists());
+                let snapshot_started = Instant::now();
+                byte_emitter
+                    .writer
+                    .try_write_snapshot_for_capacity_proof(byte_snapshot_path.clone())
+                    .expect("near-byte-cap snapshot command must fit the bounded writer queue");
+                let snapshot_result =
+                    wait_for_capacity_snapshot_ack(byte_emitter.writer, proof_deadline);
+                byte_snapshot_write_ms = snapshot_started.elapsed().as_secs_f64() * 1000.0;
+                match snapshot_result {
+                    Ok(()) => {
+                        byte_snapshot_write_succeeded = true;
+                        byte_snapshot_file_bytes = fs::metadata(&byte_snapshot_path)
+                            .expect("successful near-byte snapshot must exist")
+                            .len();
+                        assert!(byte_snapshot_file_bytes > 0);
+                        assert!(byte_snapshot_file_bytes <= journal::MAX_JOURNAL_BYTES);
+                    }
+                    Err(error) => {
+                        assert!(
+                            is_snapshot_byte_cap_error(&error),
+                            "near-byte snapshot may fail only at its documented byte cap: {error}"
+                        );
+                        byte_snapshot_write_limit_rejected = true;
+                        assert!(
+                            !byte_snapshot_path.exists(),
+                            "a bounded encode failure must not leave a partial sidecar"
+                        );
+                    }
+                }
+                assert_eq!(
+                    capacity_writer_file_sha256(byte_emitter.writer, proof_deadline),
+                    byte_snapshot_prefix_hash,
+                    "writing a snapshot must not mutate the canonical journal prefix"
+                );
+
+                let (tail_batch_id, tail_events) =
+                    byte_emitter.make_events(PointerMessageKind::Update, 1);
+                assert_eq!(tail_events.len(), 1);
+                let expected_tail_sample = tail_events
+                    .iter()
+                    .find_map(|event| match event {
+                        DirectCaptureEvent::PhysicalSample(sample) => Some(sample.as_ref().clone()),
+                        _ => None,
+                    })
+                    .expect("one-sample Direct Update must produce one raw sample");
+                assert_eq!(expected_tail_sample.raw_payload.len(), 159);
+                let tail_preceding_sequence = byte_successful_records;
+                let (tail_ack, tail_latency_ms) = byte_emitter.submit(tail_batch_id, tail_events);
+                let tail_records = match tail_ack {
+                    ProjectWriterAck::CaptureCommitted {
+                        batch_id: acknowledged,
+                        records,
+                    } => {
+                        assert_eq!(acknowledged, tail_batch_id);
+                        records
+                    }
+                    ProjectWriterAck::CaptureFailed { error, .. } => {
+                        panic!("159-byte snapshot tail must fit below the file cap: {error}")
+                    }
+                    other => panic!("unexpected near-byte snapshot-tail ACK: {other:?}"),
+                };
+                assert_eq!(tail_records.len(), 1);
+                assert_capacity_history_indices(&tail_records, 1, true);
+                let JournalEvent::PhysicalSample(acknowledged_tail_sample) = &tail_records[0].event
+                else {
+                    panic!("one-sample Direct Update must ACK one physical sample row")
+                };
+                assert_eq!(tail_records[0].sequence, tail_preceding_sequence + 1);
+                assert_eq!(acknowledged_tail_sample.as_ref(), &expected_tail_sample);
+                assert_eq!(
+                    acknowledged_tail_sample.source_api,
+                    PROVISIONAL_DIRECT_SOURCE_API
+                );
+                assert_eq!(
+                    acknowledged_tail_sample.source_device_id.as_deref(),
+                    Some("session-scoped-handle-D129")
+                );
+                assert_eq!(acknowledged_tail_sample.pointer_id, Some(29));
+                assert_eq!(
+                    acknowledged_tail_sample.config_id.as_deref(),
+                    Some("f4-synthetic-config")
+                );
+                byte_successful_records += 1;
+                byte_successful_samples += 1;
+                byte_snapshot_tail_sample = Some(expected_tail_sample);
+                byte_snapshot_tail_batch_id = tail_batch_id;
+                byte_snapshot_tail_ack_latency_ms = tail_latency_ms;
+                update_byte_capacity_checkpoints(
+                    &byte_journal_path,
+                    byte_workload_started,
+                    byte_successful_records,
+                    &byte_checkpoint_targets,
+                    &mut byte_checkpoint_index,
+                    &mut byte_checkpoints,
+                );
+                byte_snapshot_checkpoint_done = true;
+
+                let prefix_hash_after_tail =
+                    capacity_writer_file_sha256(byte_emitter.writer, proof_deadline);
+                assert_ne!(prefix_hash_after_tail, byte_snapshot_prefix_hash);
+                let load_started = Instant::now();
+                let snapshot_tail = capacity_writer_snapshot_replay(
+                    byte_emitter.writer,
+                    byte_snapshot_path.clone(),
+                    proof_deadline,
+                );
+                byte_snapshot_load_ms = load_started.elapsed().as_secs_f64() * 1000.0;
+                byte_snapshot_tail_records_replayed = snapshot_tail.replayed_tail_records;
+                match &snapshot_tail.disposition {
+                    SnapshotDisposition::Used => {
+                        assert!(byte_snapshot_write_succeeded);
+                        assert_eq!(snapshot_tail.replayed_tail_records, 1);
+                        byte_snapshot_load_disposition_code = 1;
+                    }
+                    SnapshotDisposition::Missing => {
+                        assert!(byte_snapshot_write_limit_rejected);
+                        assert!(!byte_snapshot_path.exists());
+                        assert_eq!(snapshot_tail.replayed_tail_records, 0);
+                        byte_snapshot_fallback_used = true;
+                        byte_snapshot_load_disposition_code = 2;
+                    }
+                    SnapshotDisposition::Rejected(reason) => {
+                        assert!(byte_snapshot_write_succeeded);
+                        assert!(
+                            is_snapshot_byte_cap_error(reason),
+                            "near-byte snapshot load may fall back only at its documented byte cap: {reason}"
+                        );
+                        assert_eq!(snapshot_tail.replayed_tail_records, 0);
+                        byte_snapshot_fallback_used = true;
+                        byte_snapshot_load_disposition_code = 3;
+                    }
+                }
+                assert!(!snapshot_tail.recovery.truncated_final_record);
+                let hash_before_snapshot_replay_drop =
+                    capacity_writer_file_sha256(byte_emitter.writer, proof_deadline);
+                assert_eq!(hash_before_snapshot_replay_drop, prefix_hash_after_tail);
+                let canonical_state =
+                    capacity_writer_journal_read(byte_emitter.writer, proof_deadline).state;
+                assert_eq!(snapshot_tail.state, canonical_state);
+                assert_eq!(canonical_state.last_sequence, byte_successful_records);
+                assert_eq!(
+                    canonical_state.physical_samples.len() as u64,
+                    byte_successful_samples
+                );
+                assert_eq!(canonical_state.active_strokes.len(), 1);
+                let durable_tail_sample = canonical_state
+                    .physical_samples
+                    .last()
+                    .expect("near-byte canonical state must include the Direct tail sample");
+                assert_eq!(durable_tail_sample.sequence, tail_preceding_sequence + 1);
+                assert_eq!(
+                    &durable_tail_sample.sample,
+                    byte_snapshot_tail_sample
+                        .as_ref()
+                        .expect("near-byte snapshot tail sample was captured")
+                );
+                drop(canonical_state);
+                drop(snapshot_tail);
+                assert_eq!(
+                    capacity_writer_file_sha256(byte_emitter.writer, proof_deadline),
+                    prefix_hash_after_tail,
+                    "snapshot and canonical replay must leave the journal bytes unchanged"
+                );
+            }
+        };
+        assert!(byte_successful_records < journal::MAX_JOURNAL_RECORDS as u64);
+        assert!(byte_successful_samples < journal::MAX_JOURNAL_RECORDS as u64);
+        assert!(byte_snapshot_checkpoint_done);
+        assert!(byte_snapshot_prefix_file_bytes >= byte_snapshot_checkpoint_target);
+        assert!(byte_snapshot_prefix_file_bytes < journal::MAX_JOURNAL_BYTES);
+        assert!(byte_checkpoints.iter().any(|checkpoint| {
+            checkpoint[1] == byte_snapshot_prefix_file_bytes
+                && checkpoint[1] >= byte_snapshot_checkpoint_target
+        }));
+        assert!(byte_snapshot_prefix_records > 0);
+        assert!(byte_snapshot_prefix_samples > 0);
+        assert!(byte_snapshot_write_succeeded ^ byte_snapshot_write_limit_rejected);
+        assert_eq!(
+            byte_snapshot_load_disposition_code != 1,
+            byte_snapshot_fallback_used
+        );
+        assert_eq!(
+            byte_snapshot_tail_records_replayed,
+            if byte_snapshot_load_disposition_code == 1 {
+                1
+            } else {
+                0
+            }
+        );
+        assert!(byte_snapshot_tail_sample.is_some());
+        assert!(byte_cap_failed_samples > 0);
+        assert_eq!(byte_checkpoints.len(), byte_checkpoint_targets.len());
+        assert!(
+            byte_checkpoints
+                .windows(2)
+                .all(|pair| pair[0][1] < pair[1][1])
+        );
+        assert!(byte_checkpoints.last().unwrap()[1] >= *byte_checkpoint_targets.last().unwrap());
+        assert!(byte_checkpoints.last().unwrap()[1] <= byte_cap_trigger_bytes);
+        let (extra_update_id, mut extra_update_events) =
+            byte_emitter.make_events(PointerMessageKind::Update, 1);
+        apply_worst_case_payload(&mut extra_update_events);
+        let expected_extra_update = extra_update_events.clone();
+        let (extra_byte_ack, _) = byte_emitter.submit(extra_update_id, extra_update_events);
+        match extra_byte_ack {
+            ProjectWriterAck::CaptureFailed {
+                records,
+                unwritten_events,
+                storage_limit,
+                writer_poisoned,
+                ..
+            } => {
+                assert!(records.is_empty());
+                assert_eq!(unwritten_events, expected_extra_update);
+                assert_eq!(storage_limit, Some(JournalStorageLimit::FileBytes));
+                assert!(!writer_poisoned);
+            }
+            other => panic!("post-cap worst-case Update was not retained: {other:?}"),
+        }
+        assert_eq!(
+            fs::metadata(&byte_journal_path).unwrap().len(),
+            byte_cap_trigger_bytes
+        );
+        assert_eq!(
+            capacity_writer_file_sha256(byte_emitter.writer, proof_deadline),
+            byte_cap_prefix_sha256
+        );
+        drop(byte_emitter);
+        let byte_finish = finish_capacity_writer(
+            &mut byte_writer,
+            Some("synthetic byte-cap prefix remains incomplete".to_owned()),
+            proof_deadline,
+        );
+        drop(byte_writer);
+        let byte_read = read_journal(&byte_journal_path)
+            .expect("worst-case byte-cap prefix must remain readable");
+        assert!(!byte_read.recovery.truncated_final_record);
+        let byte_finalization = byte_read
+            .state
+            .metadata_history
+            .iter()
+            .find(|entry| entry.metadata.key == "project-finalization");
+        if byte_finish.is_ok() {
+            assert!(byte_finalization.is_some());
+        }
+        if let Some(finalization) = byte_finalization {
+            assert!(
+                finalization
+                    .metadata
+                    .value
+                    .contains("synthetic byte-cap prefix remains incomplete")
+            );
+            assert_ne!(finalization.metadata.value, "complete-local-save");
+        }
+        let byte_final_bytes = fs::metadata(&byte_journal_path).unwrap().len();
+        assert!(byte_final_bytes <= journal::MAX_JOURNAL_BYTES);
+        assert!(
+            byte_final_bytes.saturating_add(byte_snapshot_file_bytes)
+                <= 2 * journal::MAX_JOURNAL_BYTES,
+            "near-byte journal plus snapshot exceeded the fixture disk budget"
+        );
+        let (_, _, _, _, byte_max_line_bytes) = capacity_line_statistics(&byte_journal_path);
+        assert!(byte_max_line_bytes < journal::MAX_JOURNAL_LINE_BYTES);
+        drop(byte_read);
+
+        let peak_working_set_bytes = current_process_peak_working_set_bytes()
+            .expect("hosted Windows process peak working set must be measurable");
+        assert!(
+            peak_working_set_bytes <= PROCESS_MEMORY_BUDGET_BYTES,
+            "synthetic project capacity proof exceeded its bounded working set"
+        );
+        let fixture_bytes = fs::read_dir(&fixture_root)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter_map(|entry| entry.metadata().ok())
+            .map(|metadata| metadata.len())
+            .sum::<u64>();
+        assert!(fixture_bytes <= 3 * journal::MAX_JOURNAL_BYTES);
+
+        let mut sorted_ack_latency = successful_ack_latency_ms.clone();
+        let ack_min_ms = *sorted_ack_latency
+            .iter()
+            .min_by(|left, right| left.total_cmp(right))
+            .unwrap();
+        let ack_max_ms = *sorted_ack_latency
+            .iter()
+            .max_by(|left, right| left.total_cmp(right))
+            .unwrap();
+        let ack_p50_ms = capacity_percentile(&mut sorted_ack_latency, 50);
+        let ack_p95_ms = capacity_percentile(&mut sorted_ack_latency, 95);
+        let ack_p99_ms = capacity_percentile(&mut sorted_ack_latency, 99);
+        let mut proof = serde_json::Map::new();
+        for section in [
+            serde_json::json!({
+                "schema_version": 1,
+                "synthetic_only": 1,
+                "hardware_or_model_evidence": 0,
+                "native_frame_struct_bytes": std::mem::size_of::<windows_sys::Win32::UI::Input::Pointer::POINTER_PEN_INFO>(),
+                "owned_pointer_sample_struct_bytes": std::mem::size_of::<OwnedPointerSample>(),
+                "physical_sample_struct_shallow_bytes": std::mem::size_of::<PhysicalSample>(),
+                "direct_raw_dwp3_bytes_per_sample": 159,
+                "direct_profile_raw_payload_bytes_per_sample": 159,
+                "direct_profile_raw_payload_sample_count": durable_sample_count,
+                "direct_profile_payload_bytes": direct_payload_bytes,
+                "direct_sample_rows_serialized_sha256": ack_sample_sha256,
+                "direct_profile_durable_samples_and_frames": durable_sample_count,
+                "direct_profile_attempted_frames": record_cap_attempted_frames,
+                "direct_profile_strokes_started": strokes_started,
+                "direct_profile_strokes_committed": strokes_committed,
+                "direct_profile_successful_records": record_count,
+                "direct_profile_batch_count": record_cap_batch_count,
+                "direct_down_one_sample_batches": 1_986,
+                "direct_update_62_sample_batches": 1_984,
+                "direct_update_124_sample_batches": 1,
+                "direct_update_one_sample_batches": 1,
+                "direct_up_one_sample_batches": 1_984,
+                "direct_up_two_sample_batches": 1,
+                "project_writer_command_queue_capacity": project_runtime::COMMAND_CAPACITY,
+                "project_writer_ack_queue_capacity": project_runtime::ACK_CAPACITY,
+                "project_writer_queued_sample_capacity": project_runtime::QUEUED_SAMPLE_CAPACITY,
+                "native_history_entry_limit": win32_pointer::MAX_HISTORY_ENTRIES,
+                "probe_pending_record_capacity": win32_pointer::MAX_RETAINED_RECORDS,
+                "direct_in_memory_sample_capacity": win32_pointer::MAX_RETAINED_SAMPLES,
+                "direct_profile_successful_ack_count": successful_ack_latency_ms.len(),
+                "direct_profile_failed_ack_count": failed_ack_latency_ms.len(),
+                "direct_profile_ack_latency_min_ms": ack_min_ms,
+                "direct_profile_ack_latency_p50_ms": ack_p50_ms,
+                "direct_profile_ack_latency_p95_ms": ack_p95_ms,
+                "direct_profile_ack_latency_p99_ms": ack_p99_ms,
+                "direct_profile_ack_latency_max_ms": ack_max_ms,
+                "direct_profile_ack_latency_observations": successful_ack_latency_ms.len(),
+                "direct_profile_failed_ack_latency_ms": failed_ack_latency_ms
+            }),
+            serde_json::json!({
+                "record_limit_records": journal::MAX_JOURNAL_RECORDS,
+                "record_limit_file_bytes_at_cap": record_cap_journal_bytes,
+                "record_limit_unwritten_suffix_events": expected_up_suffix.len(),
+                "record_limit_unwritten_suffix_samples": direct_capture_sample_count(
+                    &expected_up_suffix
+                ),
+                "record_limit_queued_after_cap_events": expected_queued_down.len(),
+                "record_limit_queued_after_cap_samples": direct_capture_sample_count(
+                    &expected_queued_down
+                ),
+                "record_limit_prefix_unchanged_after_rejection": 1,
+                "record_limit_full_replay_ms": full_replay_ms,
+                "record_limit_snapshot_prefix_sequence": journal::MAX_JOURNAL_RECORDS as u64 - 1,
+                "record_limit_snapshot_prefix_file_bytes": snapshot_prefix_journal_bytes,
+                "record_limit_snapshot_file_bytes": snapshot_file_bytes,
+                "record_limit_snapshot_tail_validation_ms": snapshot_tail_validation_ms,
+                "record_limit_snapshot_tail_records": 1,
+                "record_limit_snapshot_state_equals_full_replay": 1,
+                "record_limit_torn_tail_recovered": 1,
+                "journal_line_limit_bytes": journal::MAX_JOURNAL_LINE_BYTES,
+                "direct_header_line_bytes": header_bytes,
+                "direct_record_line_min_bytes": min_line_bytes,
+                "direct_record_line_median_bytes": median_line_bytes,
+                "direct_record_line_p95_bytes": p95_line_bytes,
+                "direct_record_line_max_bytes": max_line_bytes
+            }),
+            serde_json::json!({
+                "worst_case_payload_limit_bytes": journal::MAX_RAW_PAYLOAD_BYTES,
+                "worst_case_raw_payload_bytes_per_sample": journal::MAX_RAW_PAYLOAD_BYTES,
+                "worst_case_raw_payload_successful_sample_count": byte_successful_samples - 1,
+                "worst_case_raw_payload_successful_bytes":
+                    (byte_successful_samples - 1) * journal::MAX_RAW_PAYLOAD_BYTES as u64,
+                "worst_case_successful_records_before_byte_rejection": byte_successful_records - 1,
+                "worst_case_successful_samples_before_byte_rejection": byte_successful_samples - 1,
+                "byte_workload_total_successful_records_before_rejection": byte_successful_records,
+                "byte_workload_total_successful_samples_before_rejection": byte_successful_samples,
+                "worst_case_update_batch_samples": 256,
+                "worst_case_update_batches_committed_before_byte_rejection": byte_update_batches - 1,
+                "worst_case_update_batches_attempted_through_rejection": byte_update_batches,
+                "worst_case_byte_checkpoint_targets_bytes": byte_checkpoint_targets,
+                "worst_case_byte_checkpoints": byte_checkpoints,
+                "worst_case_rejected_suffix_samples": byte_cap_failed_samples,
+                "worst_case_byte_rejection_ack_latency_ms": byte_cap_failure_latency_ms,
+                "worst_case_file_bytes_at_rejection": byte_cap_trigger_bytes,
+                "worst_case_prefix_unchanged_after_rejection": 1,
+                "worst_case_file_bytes_after_finish_attempt": byte_final_bytes,
+                "worst_case_finish_ack_succeeded": u8::from(byte_finish.is_ok()),
+                "worst_case_record_line_max_bytes": byte_max_line_bytes,
+                "near_byte_snapshot_checkpoint_target_bytes": byte_snapshot_checkpoint_target,
+                "near_byte_snapshot_prefix_file_bytes": byte_snapshot_prefix_file_bytes,
+                "near_byte_snapshot_prefix_records": byte_snapshot_prefix_records,
+                "near_byte_snapshot_prefix_samples": byte_snapshot_prefix_samples,
+                "near_byte_snapshot_prefix_hash_unchanged": 1,
+                "near_byte_snapshot_write_ms": byte_snapshot_write_ms,
+                "near_byte_snapshot_file_bytes": byte_snapshot_file_bytes,
+                "near_byte_snapshot_write_succeeded": u8::from(byte_snapshot_write_succeeded),
+                "near_byte_snapshot_write_rejected_by_byte_cap":
+                    u8::from(byte_snapshot_write_limit_rejected),
+                "near_byte_snapshot_tail_batch_id": byte_snapshot_tail_batch_id,
+                "near_byte_snapshot_tail_sample_count": 1,
+                "near_byte_snapshot_tail_raw_payload_bytes": 159,
+                "near_byte_snapshot_tail_ack_latency_ms": byte_snapshot_tail_ack_latency_ms,
+                "near_byte_snapshot_load_ms": byte_snapshot_load_ms,
+                "near_byte_snapshot_load_disposition_code": byte_snapshot_load_disposition_code,
+                "near_byte_snapshot_tail_records_replayed": byte_snapshot_tail_records_replayed
+            }),
+            serde_json::json!({
+                "near_byte_snapshot_canonical_state_equals_full_replay": 1,
+                "near_byte_snapshot_canonical_fallback_used": u8::from(byte_snapshot_fallback_used),
+                "near_byte_snapshot_journal_hash_unchanged_by_snapshot_and_replay": 1,
+                "near_byte_snapshot_and_journal_within_two_caps": 1,
+                "process_peak_working_set_bytes": peak_working_set_bytes,
+                "process_working_set_budget_bytes": PROCESS_MEMORY_BUDGET_BYTES,
+                "fixture_disk_bytes": fixture_bytes,
+                "proof_runtime_ms": proof_started.elapsed().as_millis(),
+                "proof_runtime_guard_ms": PROOF_DEADLINE.as_millis(),
+                "controller_cap_close_cancel_save_discard_new_open_verified": 1,
+                "controller_record_cap_failed_on_down_without_late_up": 1,
+                "controller_pending_down_retained_after_cancel_and_failed_save": 1,
+                "controller_diagnostic_flush_preserved_failed_suffix": 1,
+                "controller_correction_save_failure_kept_draft": 1,
+                "file_byte_limit_bytes": journal::MAX_JOURNAL_BYTES
+            }),
+        ] {
+            let serde_json::Value::Object(fields) = section else {
+                unreachable!("capacity proof section must be a JSON object");
+            };
+            proof.extend(fields);
+        }
+        let proof = serde_json::Value::Object(proof);
+        let proof_bytes = serde_json::to_vec_pretty(&proof).unwrap();
+        let mut proof_file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&proof_path)
+            .expect("numeric capacity manifest must not overwrite a prior artifact");
+        proof_file.write_all(&proof_bytes).unwrap();
+        proof_file.flush().unwrap();
+        proof_file.sync_all().unwrap();
     }
 }
