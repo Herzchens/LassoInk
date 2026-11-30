@@ -18,6 +18,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
 
@@ -1071,6 +1072,77 @@ pub(crate) struct JournalWriter {
     fail_next_flush: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReadOnlyProjectReason {
+    ReadOnlyLease,
+    StorageCapacity(JournalStorageLimit),
+    LegacyMigrationCapacity(JournalStorageLimit),
+    StartupWriteFailure,
+}
+
+/// An immutable, parser-verified project view which keeps the file lease alive
+/// for the lifetime of view and export operations. No writer methods are
+/// exposed from this type.
+pub(crate) struct ReadOnlyProject {
+    path: PathBuf,
+    _lease: ReadOnlyLeaseToken,
+    pub header: JournalHeader,
+    pub state: Arc<JournalReplayState>,
+    pub schema_version: u32,
+    pub recovery: JournalRecovery,
+    pub snapshot_disposition: SnapshotDisposition,
+    pub snapshot_tail_records: usize,
+    pub valid_prefix_bytes: u64,
+    pub file_bytes: u64,
+    pub prefix_fingerprint: u64,
+    pub reason: ReadOnlyProjectReason,
+}
+
+#[derive(Clone)]
+pub(crate) struct ReadOnlyLeaseToken {
+    _file: Arc<File>,
+}
+
+impl ReadOnlyProject {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn lease_token(&self) -> ReadOnlyLeaseToken {
+        self._lease.clone()
+    }
+}
+
+pub(crate) enum ProjectStartupMode {
+    Writable {
+        path: PathBuf,
+        writer: Box<JournalWriter>,
+    },
+    ReadOnly(ReadOnlyProject),
+}
+
+pub(crate) struct StartupSessionBatch {
+    pub session_id: String,
+    pub started_at_unix_ns: u128,
+    pub config_id: Option<String>,
+    pub provenance: String,
+    pub metadata: Vec<JournalMetadata>,
+    /// Rows reserved by startup preflight but appended later by the window
+    /// lifecycle, after its actual origin and clock values are available.
+    pub preflight_only_metadata: Vec<JournalMetadata>,
+}
+
+/// A stable parse lease acquired before deciding whether project startup may
+/// append a new epoch. Writable candidates hold the exclusive writer lease;
+/// read-only candidates hold a shared reader lease.
+pub(crate) struct JournalOpenCandidate {
+    path: PathBuf,
+    file: File,
+    writable: bool,
+    file_bytes: u64,
+    parsed: JournalReadResult,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct MaterializedState {
     journal_id: String,
@@ -1301,6 +1373,11 @@ impl JournalReplayState {
 
     fn contains_stroke(&self, target: &StrokeRef) -> bool {
         self.stroke_domains.contains_key(target)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_session_id(&self, session_id: &str) -> bool {
+        self.session_ids.contains(session_id)
     }
 
     fn stroke_is_visible(&self, target: &StrokeRef) -> bool {
@@ -2428,6 +2505,551 @@ fn acquire_writer_lease(file: &File) -> Result<(), JournalError> {
     }
 }
 
+fn open_shared_read_lease(path: &Path) -> Result<File, JournalError> {
+    let file = File::open(path).map_err(JournalError::io)?;
+    match file.try_lock_shared() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(JournalError::writer_lease_busy()),
+        Err(TryLockError::Error(error)) => Err(JournalError::io(error)),
+    }
+}
+
+impl JournalOpenCandidate {
+    pub(crate) fn open(path: PathBuf) -> Result<Self, JournalError> {
+        let (mut file, writable) = match OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(file) => match file.try_lock() {
+                Ok(()) => (file, true),
+                Err(TryLockError::WouldBlock) => (open_shared_read_lease(&path)?, false),
+                Err(TryLockError::Error(error)) => return Err(JournalError::io(error)),
+            },
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                (open_shared_read_lease(&path)?, false)
+            }
+            Err(error) => return Err(JournalError::io(error)),
+        };
+        let file_bytes_before = file.metadata().map_err(JournalError::io)?.len();
+        if file_bytes_before > MAX_JOURNAL_BYTES {
+            return Err(JournalError::limit("journal file exceeds the byte cap"));
+        }
+        file.seek(SeekFrom::Start(0)).map_err(JournalError::io)?;
+        let parsed = parse_journal(&mut file)?;
+        let file_bytes_after = file.metadata().map_err(JournalError::io)?.len();
+        if file_bytes_before != file_bytes_after {
+            return Err(JournalError::invalid(
+                "journal changed while its project-open lease was held",
+            ));
+        }
+        Ok(Self {
+            path,
+            file,
+            writable,
+            file_bytes: file_bytes_after,
+            parsed,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_shared_for_test(path: PathBuf) -> Result<Self, JournalError> {
+        let mut file = open_shared_read_lease(&path)?;
+        let file_bytes_before = file.metadata().map_err(JournalError::io)?.len();
+        if file_bytes_before > MAX_JOURNAL_BYTES {
+            return Err(JournalError::limit("journal file exceeds the byte cap"));
+        }
+        file.seek(SeekFrom::Start(0)).map_err(JournalError::io)?;
+        let parsed = parse_journal(&mut file)?;
+        let file_bytes_after = file.metadata().map_err(JournalError::io)?.len();
+        if file_bytes_before != file_bytes_after {
+            return Err(JournalError::invalid(
+                "journal changed while its project-open lease was held",
+            ));
+        }
+        Ok(Self {
+            path,
+            file,
+            writable: false,
+            file_bytes: file_bytes_after,
+            parsed,
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn schema_version(&self) -> u32 {
+        self.parsed.schema_version
+    }
+
+    pub(crate) fn recovered_truncated_final_record(&self) -> bool {
+        self.parsed.recovery.truncated_final_record
+    }
+
+    pub(crate) fn header(&self) -> &JournalHeader {
+        &self.parsed.header
+    }
+
+    pub(crate) fn recovery(&self) -> &JournalRecovery {
+        &self.parsed.recovery
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preflight_startup_batch_for_test(
+        &self,
+        startup: &StartupSessionBatch,
+    ) -> Result<(), JournalError> {
+        preflight_startup_session(
+            &self.parsed.header,
+            &self.parsed.state,
+            self.parsed.recovery.valid_prefix_bytes,
+            startup,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn startup_batch_encoded_bytes_for_test(
+        &self,
+        startup: &StartupSessionBatch,
+    ) -> Result<u64, JournalError> {
+        preflight_startup_session_from_prefix(
+            &self.parsed.header,
+            &self.parsed.state.session_ids,
+            &self.parsed.state.active_strokes,
+            self.parsed.state.last_sequence,
+            &self.parsed.state.current_session_id,
+            0,
+            startup,
+        )
+    }
+
+    pub(crate) fn read_only(
+        self,
+        snapshot_path: &Path,
+        reason: ReadOnlyProjectReason,
+    ) -> Result<ReadOnlyProject, JournalError> {
+        let snapshot = load_snapshot_from_read_result(&self.parsed, snapshot_path)?;
+        self.into_read_only_snapshot(snapshot, reason)
+    }
+
+    fn into_read_only_snapshot(
+        self,
+        snapshot: SnapshotReplayResult,
+        reason: ReadOnlyProjectReason,
+    ) -> Result<ReadOnlyProject, JournalError> {
+        let prefix_fingerprint = self
+            .parsed
+            .checkpoints
+            .last()
+            .map(|checkpoint| checkpoint.fingerprint)
+            .ok_or_else(|| JournalError::invalid("journal has no validated header prefix"))?;
+        Ok(ReadOnlyProject {
+            path: self.path,
+            _lease: ReadOnlyLeaseToken {
+                _file: Arc::new(self.file),
+            },
+            header: self.parsed.header.clone(),
+            state: Arc::new(snapshot.state),
+            schema_version: self.parsed.schema_version,
+            recovery: self.parsed.recovery.clone(),
+            snapshot_disposition: snapshot.disposition,
+            snapshot_tail_records: snapshot.replayed_tail_records,
+            valid_prefix_bytes: self.parsed.recovery.valid_prefix_bytes,
+            file_bytes: self.file_bytes,
+            prefix_fingerprint,
+            reason,
+        })
+    }
+
+    pub(crate) fn start_current_schema(
+        self,
+        snapshot_path: &Path,
+        startup: StartupSessionBatch,
+    ) -> Result<ProjectStartupMode, JournalError> {
+        #[cfg(test)]
+        {
+            self.start_current_schema_inner(snapshot_path, startup, false)
+        }
+        #[cfg(not(test))]
+        {
+            self.start_current_schema_inner(snapshot_path, startup)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_current_schema_with_sync_failure_for_test(
+        self,
+        snapshot_path: &Path,
+        startup: StartupSessionBatch,
+    ) -> Result<ProjectStartupMode, JournalError> {
+        self.start_current_schema_inner(snapshot_path, startup, true)
+    }
+
+    fn start_current_schema_inner(
+        self,
+        snapshot_path: &Path,
+        startup: StartupSessionBatch,
+        #[cfg(test)] fail_first_startup_sync: bool,
+    ) -> Result<ProjectStartupMode, JournalError> {
+        if self.parsed.schema_version != JOURNAL_SCHEMA_VERSION {
+            return Err(JournalError::invalid(
+                "legacy journal must be migrated to schema 4 before writable startup",
+            ));
+        }
+        if !self.writable {
+            return Ok(ProjectStartupMode::ReadOnly(
+                self.read_only(snapshot_path, ReadOnlyProjectReason::ReadOnlyLease)?,
+            ));
+        }
+
+        let snapshot = load_snapshot_from_read_result(&self.parsed, snapshot_path)?;
+        let prefix_fingerprint = self
+            .parsed
+            .checkpoints
+            .last()
+            .map(|checkpoint| checkpoint.fingerprint)
+            .ok_or_else(|| JournalError::invalid("journal has no validated header prefix"))?;
+        if let Err(error) = preflight_startup_session(
+            &self.parsed.header,
+            &snapshot.state,
+            self.parsed.recovery.valid_prefix_bytes,
+            &startup,
+        ) {
+            if let Some(limit) = error.storage_limit {
+                return Ok(ProjectStartupMode::ReadOnly(self.into_read_only_snapshot(
+                    snapshot,
+                    ReadOnlyProjectReason::StorageCapacity(limit),
+                )?));
+            }
+            return Err(error);
+        }
+
+        let path_after_startup_failure = self.path.clone();
+        let mut file = self.file;
+        let position_result = (|| {
+            if self.parsed.recovery.truncated_final_record {
+                file.set_len(self.parsed.recovery.valid_prefix_bytes)
+                    .map_err(JournalError::io)?;
+                file.sync_all().map_err(JournalError::io)?;
+            }
+            file.seek(SeekFrom::End(0)).map_err(JournalError::io)?;
+            Ok::<(), JournalError>(())
+        })();
+        if position_result.is_err() {
+            drop(file);
+            let candidate = JournalOpenCandidate::open(path_after_startup_failure.clone())?;
+            return Ok(ProjectStartupMode::ReadOnly(candidate.read_only(
+                snapshot_path,
+                ReadOnlyProjectReason::StartupWriteFailure,
+            )?));
+        }
+        let mut writer = JournalWriter {
+            path: path_after_startup_failure.clone(),
+            file,
+            header: self.parsed.header.clone(),
+            state: snapshot.state,
+            bytes_written: self.parsed.recovery.valid_prefix_bytes,
+            prefix_fingerprint,
+            poisoned: false,
+            recovered_truncated_final_record: self.parsed.recovery.truncated_final_record,
+            #[cfg(test)]
+            fail_next_sync_after_write: fail_first_startup_sync,
+            #[cfg(test)]
+            fail_next_flush: false,
+        };
+        if append_startup_session(&mut writer, startup).is_err() {
+            drop(writer);
+            let candidate = JournalOpenCandidate::open(path_after_startup_failure.clone())?;
+            return Ok(ProjectStartupMode::ReadOnly(candidate.read_only(
+                snapshot_path,
+                ReadOnlyProjectReason::StartupWriteFailure,
+            )?));
+        }
+        Ok(ProjectStartupMode::Writable {
+            path: path_after_startup_failure,
+            writer: Box::new(writer),
+        })
+    }
+
+    pub(crate) fn migrate_legacy_and_startup(
+        self,
+        destination_path: PathBuf,
+        source_snapshot_path: &Path,
+        startup: StartupSessionBatch,
+    ) -> Result<ProjectStartupMode, JournalError> {
+        if self.parsed.schema_version == JOURNAL_SCHEMA_VERSION {
+            return Err(JournalError::invalid(
+                "schema-4 project does not need legacy migration",
+            ));
+        }
+        if !matches!(self.parsed.schema_version, 1..=3) {
+            return Err(JournalError::invalid(
+                "project schema is unsupported for migration",
+            ));
+        }
+        if !self.writable {
+            return Ok(ProjectStartupMode::ReadOnly(self.read_only(
+                source_snapshot_path,
+                ReadOnlyProjectReason::ReadOnlyLease,
+            )?));
+        }
+        if let Err(error) = preflight_legacy_migration_startup(&self.parsed, &startup) {
+            if let Some(limit) = error.storage_limit {
+                return Ok(ProjectStartupMode::ReadOnly(self.read_only(
+                    source_snapshot_path,
+                    ReadOnlyProjectReason::LegacyMigrationCapacity(limit),
+                )?));
+            }
+            return Err(error);
+        }
+
+        let source_schema_version = self.parsed.schema_version;
+        let source_journal_id = self.parsed.header.journal_id.clone();
+        let source_prefix_fingerprint = self
+            .parsed
+            .checkpoints
+            .last()
+            .map(|checkpoint| checkpoint.fingerprint)
+            .ok_or_else(|| JournalError::invalid("legacy journal has no validated prefix"))?;
+        let source_record_count = self.parsed.records.len() as u64;
+        let stage = OwnedMigrationStage::create(&destination_path)?;
+        let mut writer = JournalWriter::create(stage.journal_path(), self.parsed.header.clone())?;
+        for source_record in &self.parsed.records {
+            let sequence = writer.append_event(source_record.event.clone())?;
+            if sequence != source_record.sequence {
+                return Err(JournalError::invalid(
+                    "schema migration did not preserve validated source ordering",
+                ));
+            }
+        }
+        writer.append_event(JournalEvent::MigrationProvenance {
+            source_schema_version,
+            source_journal_id,
+            source_prefix_fingerprint,
+            source_record_count,
+            app_arrival_elapsed_ns: None,
+        })?;
+        append_startup_session(&mut writer, startup)?;
+        writer.flush()?;
+        drop(writer);
+        stage.publish(&destination_path)?;
+        drop(self.file);
+        let writer = JournalWriter::open_append(destination_path.clone())?;
+        Ok(ProjectStartupMode::Writable {
+            path: destination_path,
+            writer: Box::new(writer),
+        })
+    }
+}
+
+fn preflight_event_bytes(
+    header: &JournalHeader,
+    sequence: &mut u64,
+    current_session_id: &mut String,
+    bytes_written: &mut u64,
+    event: JournalEvent,
+) -> Result<(), JournalError> {
+    if *sequence as usize >= MAX_JOURNAL_RECORDS {
+        return Err(JournalError::storage_limit(
+            JournalStorageLimit::RecordCount,
+            "journal record cap leaves no room for the complete startup batch",
+        ));
+    }
+    let next_sequence = sequence
+        .checked_add(1)
+        .ok_or_else(|| JournalError::limit("journal sequence counter overflow"))?;
+    let app_epoch_id = match &event {
+        JournalEvent::SessionEpochStarted { epoch, .. } => epoch.session_id.clone(),
+        _ => current_session_id.clone(),
+    };
+    let record = JournalRecord {
+        sequence: next_sequence,
+        app_epoch_id,
+        event,
+    };
+    validate_record_before_encoding(header, &record)?;
+    let line = encode_row(&encode_record_fields(&record, JOURNAL_SCHEMA_VERSION)?)?;
+    if bytes_written.saturating_add(line.len() as u64) > MAX_JOURNAL_BYTES {
+        return Err(JournalError::storage_limit(
+            JournalStorageLimit::FileBytes,
+            "journal byte cap cannot fit the complete startup batch",
+        ));
+    }
+    if let JournalEvent::SessionEpochStarted { epoch, .. } = &record.event {
+        *current_session_id = epoch.session_id.clone();
+    }
+    *sequence = next_sequence;
+    *bytes_written = bytes_written.saturating_add(line.len() as u64);
+    Ok(())
+}
+
+fn preflight_startup_session_from_prefix(
+    header: &JournalHeader,
+    session_ids: &HashSet<String>,
+    active_strokes: &HashMap<StrokeRef, StoredStrokeStart>,
+    last_sequence: u64,
+    current_session_id: &str,
+    prefix_bytes: u64,
+    startup: &StartupSessionBatch,
+) -> Result<u64, JournalError> {
+    if startup.session_id.is_empty() || session_ids.contains(&startup.session_id) {
+        return Err(JournalError::invalid(
+            "startup session ID is empty or already exists in this project",
+        ));
+    }
+    if startup
+        .metadata
+        .iter()
+        .chain(&startup.preflight_only_metadata)
+        .any(|metadata| {
+            metadata.scope == MetadataScope::Session && metadata.scope_id != startup.session_id
+        })
+    {
+        return Err(JournalError::invalid(
+            "startup session metadata must reference the new session epoch",
+        ));
+    }
+    let mut sequence = last_sequence;
+    let mut bytes_written = prefix_bytes;
+    let mut current_session_id = current_session_id.to_owned();
+    preflight_event_bytes(
+        header,
+        &mut sequence,
+        &mut current_session_id,
+        &mut bytes_written,
+        JournalEvent::SessionEpochStarted {
+            epoch: SessionEpoch {
+                session_id: startup.session_id.clone(),
+                started_at_unix_ns: Some(startup.started_at_unix_ns),
+                config_id: startup.config_id.clone(),
+                provenance: startup.provenance.clone(),
+                requires_stroke_commit: true,
+            },
+            app_arrival_elapsed_ns: 0,
+        },
+    )?;
+    for target in active_strokes.keys() {
+        preflight_event_bytes(
+            header,
+            &mut sequence,
+            &mut current_session_id,
+            &mut bytes_written,
+            JournalEvent::StrokeInterrupted {
+                target: target.clone(),
+                reason: StrokeInterruptionReason::ProcessEndedWithoutPenUp,
+                app_arrival_elapsed_ns: 0,
+            },
+        )?;
+    }
+    for metadata in &startup.metadata {
+        preflight_event_bytes(
+            header,
+            &mut sequence,
+            &mut current_session_id,
+            &mut bytes_written,
+            JournalEvent::Metadata(metadata.clone()),
+        )?;
+    }
+    for metadata in &startup.preflight_only_metadata {
+        preflight_event_bytes(
+            header,
+            &mut sequence,
+            &mut current_session_id,
+            &mut bytes_written,
+            JournalEvent::Metadata(metadata.clone()),
+        )?;
+    }
+    Ok(bytes_written)
+}
+
+fn preflight_startup_session(
+    header: &JournalHeader,
+    state: &JournalReplayState,
+    prefix_bytes: u64,
+    startup: &StartupSessionBatch,
+) -> Result<(), JournalError> {
+    preflight_startup_session_from_prefix(
+        header,
+        &state.session_ids,
+        &state.active_strokes,
+        state.last_sequence,
+        &state.current_session_id,
+        prefix_bytes,
+        startup,
+    )
+    .map(|_| ())
+}
+
+pub(crate) fn append_startup_session(
+    writer: &mut JournalWriter,
+    startup: StartupSessionBatch,
+) -> Result<(), JournalError> {
+    writer.begin_session_epoch(
+        startup.session_id,
+        startup.started_at_unix_ns,
+        startup.config_id,
+        startup.provenance,
+    )?;
+    for metadata in startup.metadata {
+        writer.append_metadata(metadata)?;
+    }
+    Ok(())
+}
+
+fn preflight_legacy_migration_startup(
+    source: &JournalReadResult,
+    startup: &StartupSessionBatch,
+) -> Result<(), JournalError> {
+    let header = encode_row(&encode_header_fields(
+        &source.header,
+        JOURNAL_SCHEMA_VERSION,
+    ))?;
+    if header.len() as u64 > MAX_JOURNAL_BYTES {
+        return Err(JournalError::storage_limit(
+            JournalStorageLimit::FileBytes,
+            "migrated journal header exceeds the file byte cap",
+        ));
+    }
+    let mut sequence = 0u64;
+    let mut bytes_written = header.len() as u64;
+    let mut current_session_id = source.header.session_id.clone();
+    for source_record in &source.records {
+        preflight_event_bytes(
+            &source.header,
+            &mut sequence,
+            &mut current_session_id,
+            &mut bytes_written,
+            source_record.event.clone(),
+        )?;
+    }
+    let source_prefix_fingerprint = source
+        .checkpoints
+        .last()
+        .map(|checkpoint| checkpoint.fingerprint)
+        .ok_or_else(|| JournalError::invalid("legacy journal has no validated prefix"))?;
+    preflight_event_bytes(
+        &source.header,
+        &mut sequence,
+        &mut current_session_id,
+        &mut bytes_written,
+        JournalEvent::MigrationProvenance {
+            source_schema_version: source.schema_version,
+            source_journal_id: source.header.journal_id.clone(),
+            source_prefix_fingerprint,
+            source_record_count: source.records.len() as u64,
+            app_arrival_elapsed_ns: None,
+        },
+    )?;
+    preflight_startup_session_from_prefix(
+        &source.header,
+        &source.state.session_ids,
+        &source.state.active_strokes,
+        sequence,
+        &source.state.current_session_id,
+        bytes_written,
+        startup,
+    )
+    .map(|_| ())
+}
+
 impl JournalWriter {
     pub(crate) fn create(path: PathBuf, header: JournalHeader) -> Result<Self, JournalError> {
         header.validate()?;
@@ -2472,6 +3094,30 @@ impl JournalWriter {
         writer.file.sync_all().map_err(JournalError::io)?;
         writer.bytes_written = header_line.len() as u64;
         writer.prefix_fingerprint = fnv_update(writer.prefix_fingerprint, &header_line);
+        Ok(writer)
+    }
+
+    pub(crate) fn create_with_startup(
+        path: PathBuf,
+        header: JournalHeader,
+        startup: StartupSessionBatch,
+    ) -> Result<Self, JournalError> {
+        header.validate()?;
+        let header_line = encode_row(&encode_header_fields(&header, JOURNAL_SCHEMA_VERSION))?;
+        if header_line.len() as u64 > MAX_JOURNAL_BYTES {
+            return Err(JournalError::storage_limit(
+                JournalStorageLimit::FileBytes,
+                "journal header exceeds the file byte cap",
+            ));
+        }
+        let initial_state = JournalReplayState::for_header(&header)?;
+        preflight_startup_session(&header, &initial_state, header_line.len() as u64, &startup)?;
+        let mut writer = Self::create(path, header)?;
+        if let Err(error) = append_startup_session(&mut writer, startup) {
+            return Err(JournalError::io(format!(
+                "new project startup failed after preflight; the created journal may be incomplete: {error}"
+            )));
+        }
         Ok(writer)
     }
 
@@ -2967,7 +3613,8 @@ impl JournalWriter {
         &mut self,
         snapshot_path: &Path,
     ) -> Result<SnapshotReplayResult, JournalError> {
-        load_snapshot_from_read_result(self.read_journal_for_capacity_proof()?, snapshot_path)
+        let journal = self.read_journal_for_capacity_proof()?;
+        load_snapshot_from_read_result(&journal, snapshot_path)
     }
 
     fn append_event(&mut self, event: JournalEvent) -> Result<u64, JournalError> {
@@ -3343,11 +3990,11 @@ pub(crate) fn load_with_snapshot(
     snapshot_path: &Path,
 ) -> Result<SnapshotReplayResult, JournalError> {
     let journal = read_journal(journal_path)?;
-    load_snapshot_from_read_result(journal, snapshot_path)
+    load_snapshot_from_read_result(&journal, snapshot_path)
 }
 
 fn load_snapshot_from_read_result(
-    journal: JournalReadResult,
+    journal: &JournalReadResult,
     snapshot_path: &Path,
 ) -> Result<SnapshotReplayResult, JournalError> {
     let full_state = journal.state.clone();
@@ -3356,7 +4003,7 @@ fn load_snapshot_from_read_result(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(SnapshotReplayResult {
                 state: full_state,
-                recovery: journal.recovery,
+                recovery: journal.recovery.clone(),
                 disposition: SnapshotDisposition::Missing,
                 replayed_tail_records: 0,
             });
@@ -3364,7 +4011,7 @@ fn load_snapshot_from_read_result(
         Err(error) => {
             return Ok(SnapshotReplayResult {
                 state: full_state,
-                recovery: journal.recovery,
+                recovery: journal.recovery.clone(),
                 disposition: SnapshotDisposition::Rejected(format!(
                     "snapshot open failed: {error}"
                 )),
@@ -3377,7 +4024,7 @@ fn load_snapshot_from_read_result(
         Err(error) => {
             return Ok(SnapshotReplayResult {
                 state: full_state,
-                recovery: journal.recovery,
+                recovery: journal.recovery.clone(),
                 disposition: SnapshotDisposition::Rejected(error.to_string()),
                 replayed_tail_records: 0,
             });
@@ -3386,7 +4033,7 @@ fn load_snapshot_from_read_result(
     if snapshot.journal_id != journal.header.journal_id {
         return Ok(SnapshotReplayResult {
             state: full_state,
-            recovery: journal.recovery,
+            recovery: journal.recovery.clone(),
             disposition: SnapshotDisposition::Rejected(
                 "snapshot journal identity does not match".to_owned(),
             ),
@@ -3402,7 +4049,7 @@ fn load_snapshot_from_read_result(
     if checkpoint.is_none() {
         return Ok(SnapshotReplayResult {
             state: full_state,
-            recovery: journal.recovery,
+            recovery: journal.recovery.clone(),
             disposition: SnapshotDisposition::Rejected(
                 "snapshot does not identify a validated journal prefix/revision".to_owned(),
             ),
@@ -3422,7 +4069,7 @@ fn load_snapshot_from_read_result(
     if prefix_state != snapshot.state {
         return Ok(SnapshotReplayResult {
             state: full_state,
-            recovery: journal.recovery,
+            recovery: journal.recovery.clone(),
             disposition: SnapshotDisposition::Rejected(
                 "snapshot materialized state differs from replayed journal prefix".to_owned(),
             ),
@@ -3443,7 +4090,7 @@ fn load_snapshot_from_read_result(
     }
     Ok(SnapshotReplayResult {
         state,
-        recovery: journal.recovery,
+        recovery: journal.recovery.clone(),
         disposition: SnapshotDisposition::Used,
         replayed_tail_records,
     })
@@ -7277,6 +7924,55 @@ mod tests {
         let _ = fs::remove_file(default_snapshot_path(path));
     }
 
+    fn startup_batch(session_id: &str, metadata: Vec<JournalMetadata>) -> StartupSessionBatch {
+        StartupSessionBatch {
+            session_id: session_id.to_owned(),
+            started_at_unix_ns: 1_800_000_000_000_000_000,
+            config_id: Some("startup-config".to_owned()),
+            provenance: "synthetic candidate startup".to_owned(),
+            metadata,
+            preflight_only_metadata: Vec::new(),
+        }
+    }
+
+    fn session_metadata(session_id: &str, key: &str, value: &str) -> JournalMetadata {
+        JournalMetadata {
+            scope: MetadataScope::Session,
+            scope_id: session_id.to_owned(),
+            source_api: None,
+            device_id: None,
+            key: key.to_owned(),
+            value: value.to_owned(),
+            provenance: "synthetic candidate test".to_owned(),
+            app_arrival_elapsed_ns: 0,
+        }
+    }
+
+    #[allow(clippy::permissions_set_readonly_false)]
+    fn clear_test_readonly_attribute(path: &Path) {
+        let mut permissions = fs::metadata(path).unwrap().permissions();
+        permissions.set_readonly(false);
+        fs::set_permissions(path, permissions).unwrap();
+    }
+
+    fn open_current_schema_readonly(
+        path: &Path,
+        snapshot_path: &Path,
+        startup: StartupSessionBatch,
+    ) -> ReadOnlyProject {
+        let candidate = JournalOpenCandidate::open_shared_for_test(path.to_path_buf())
+            .expect("valid project must parse under its read lease");
+        let mode = candidate
+            .start_current_schema(snapshot_path, startup)
+            .expect("valid read-only project must use the leased replay");
+        match mode {
+            ProjectStartupMode::ReadOnly(project) => project,
+            ProjectStartupMode::Writable { .. } => {
+                panic!("an existing shared reader must select read-only mode")
+            }
+        }
+    }
+
     #[test]
     fn schema_four_projection_correction_history_reopens_and_snapshot_replays_tail() {
         let path = temp_path("projection-correction-history");
@@ -10088,6 +10784,190 @@ REDO\t12\tsession-2\t6\t300\t10\n";
     }
 
     #[test]
+    fn near_record_cap_legacy_migration_preflights_provenance_and_startup_before_writing() {
+        let source_path = temp_path("legacy-near-record-cap-source");
+        let destination_path = temp_path("legacy-near-record-cap-destination");
+        let legacy_header = header("legacy-near-record-cap");
+        let record_count = MAX_JOURNAL_RECORDS - 2;
+        let header_row = encode_header_fields(&legacy_header, THIRD_JOURNAL_SCHEMA_VERSION);
+        let mut bytes = encode_row(&header_row).expect("schema-three header row must encode");
+        bytes
+            .try_reserve(record_count.saturating_mul(96))
+            .expect("fixed schema-three metadata prefix must reserve bounded bytes");
+        for sequence in 1..=record_count {
+            let metadata = JournalMetadata {
+                scope: MetadataScope::Session,
+                scope_id: legacy_header.session_id.clone(),
+                source_api: None,
+                device_id: None,
+                key: format!("legacy-near-cap-{sequence:06}"),
+                value: "synthetic".to_owned(),
+                provenance: "fixed schema-three near-cap fixture".to_owned(),
+                app_arrival_elapsed_ns: u128::from(sequence as u64),
+            };
+            let record = JournalRecord {
+                sequence: sequence as u64,
+                app_epoch_id: legacy_header.session_id.clone(),
+                event: JournalEvent::Metadata(metadata),
+            };
+            bytes.extend_from_slice(
+                &encode_row(
+                    &encode_record_fields(&record, THIRD_JOURNAL_SCHEMA_VERSION)
+                        .expect("schema-three metadata fields must encode"),
+                )
+                .expect("schema-three metadata row must encode"),
+            );
+        }
+        fs::write(&source_path, &bytes).unwrap();
+        assert!(fs::metadata(&source_path).unwrap().len() <= MAX_JOURNAL_BYTES);
+        let before = read_journal(&source_path).unwrap();
+        assert_eq!(before.schema_version, THIRD_JOURNAL_SCHEMA_VERSION);
+        assert_eq!(before.records.len(), record_count);
+        let startup = startup_batch(
+            "legacy-cap-resume-session",
+            vec![session_metadata(
+                "legacy-cap-resume-session",
+                "new-startup-metadata",
+                "must-be-preflighted",
+            )],
+        );
+        let candidate = JournalOpenCandidate::open(source_path.clone())
+            .expect("valid schema-three source must hold an exclusive project lease");
+        let mode = candidate
+            .migrate_legacy_and_startup(
+                destination_path.clone(),
+                &default_snapshot_path(&source_path),
+                startup,
+            )
+            .expect("record-cap legacy source must fall back before creating migration output");
+        let ProjectStartupMode::ReadOnly(readonly) = mode else {
+            panic!("migration provenance plus startup rows exceed the record cap")
+        };
+        assert_eq!(
+            readonly.reason,
+            ReadOnlyProjectReason::LegacyMigrationCapacity(JournalStorageLimit::RecordCount)
+        );
+        assert_eq!(readonly.schema_version, THIRD_JOURNAL_SCHEMA_VERSION);
+        assert_eq!(readonly.state.as_ref(), &before.state);
+        drop(readonly);
+        assert_eq!(fs::read(&source_path).unwrap(), bytes);
+        assert!(!destination_path.exists());
+
+        let mut permissions = fs::metadata(&source_path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&source_path, permissions).unwrap();
+        let readonly_destination = temp_path("legacy-readonly-no-migration");
+        let candidate = JournalOpenCandidate::open(source_path.clone())
+            .expect("read-only legacy source must acquire a shared read lease");
+        let mode = candidate
+            .migrate_legacy_and_startup(
+                readonly_destination.clone(),
+                &default_snapshot_path(&source_path),
+                startup_batch("legacy-permission-resume", Vec::new()),
+            )
+            .expect("read-only legacy source must remain viewable without migration");
+        let ProjectStartupMode::ReadOnly(readonly) = mode else {
+            panic!("filesystem read-only legacy source must not create a migrated sibling")
+        };
+        assert_eq!(readonly.reason, ReadOnlyProjectReason::ReadOnlyLease);
+        assert_eq!(readonly.state.as_ref(), &before.state);
+        drop(readonly);
+        assert_eq!(fs::read(&source_path).unwrap(), bytes);
+        assert!(!readonly_destination.exists());
+        clear_test_readonly_attribute(&source_path);
+        cleanup_journal(&source_path);
+    }
+
+    #[test]
+    fn writable_legacy_startup_publishes_migration_and_complete_startup_batch_together() {
+        let source_path = temp_path("legacy-writable-startup-source");
+        let destination_path = temp_path("legacy-writable-startup-destination");
+        let legacy_header = header("legacy-writable-startup");
+        let source_record = JournalRecord {
+            sequence: 1,
+            app_epoch_id: legacy_header.session_id.clone(),
+            event: JournalEvent::Metadata(session_metadata(
+                &legacy_header.session_id,
+                "legacy-preserved",
+                "source-row",
+            )),
+        };
+        let mut source_bytes = encode_row(&encode_header_fields(
+            &legacy_header,
+            THIRD_JOURNAL_SCHEMA_VERSION,
+        ))
+        .unwrap();
+        source_bytes.extend_from_slice(
+            &encode_row(
+                &encode_record_fields(&source_record, THIRD_JOURNAL_SCHEMA_VERSION)
+                    .expect("schema-three metadata fields must encode"),
+            )
+            .unwrap(),
+        );
+        fs::write(&source_path, &source_bytes).unwrap();
+
+        let candidate = JournalOpenCandidate::open(source_path.clone()).unwrap();
+        let mode = candidate
+            .migrate_legacy_and_startup(
+                destination_path.clone(),
+                &default_snapshot_path(&source_path),
+                startup_batch(
+                    "legacy-writable-resume",
+                    vec![session_metadata(
+                        "legacy-writable-resume",
+                        "startup-complete",
+                        "yes",
+                    )],
+                ),
+            )
+            .expect("preflighted schema-three migration must publish a complete sibling");
+        let ProjectStartupMode::Writable {
+            mut writer,
+            path: published_path,
+        } = mode
+        else {
+            panic!("small complete legacy migration/startup batch must remain writable")
+        };
+        assert_eq!(published_path, destination_path);
+        assert_eq!(writer.replay_state().migration_provenance.len(), 1);
+        assert_eq!(
+            writer.replay_state().migration_provenance[0].source_record_count,
+            1
+        );
+        assert!(
+            writer
+                .replay_state()
+                .session_ids
+                .contains("legacy-writable-resume")
+        );
+        assert!(
+            writer
+                .replay_state()
+                .metadata_history
+                .iter()
+                .any(|entry| entry.metadata.key == "startup-complete")
+        );
+        writer.flush().unwrap();
+        drop(writer);
+
+        assert_eq!(fs::read(&source_path).unwrap(), source_bytes);
+        let migrated = read_journal(&destination_path).unwrap();
+        assert_eq!(migrated.schema_version, JOURNAL_SCHEMA_VERSION);
+        assert_eq!(migrated.records.len(), 4);
+        assert_eq!(migrated.records[0], source_record);
+        assert_eq!(migrated.state.migration_provenance.len(), 1);
+        assert!(
+            migrated
+                .state
+                .metadata_history
+                .iter()
+                .any(|entry| entry.metadata.key == "startup-complete")
+        );
+        cleanup_journal(&source_path);
+        cleanup_journal(&destination_path);
+    }
+
+    #[test]
     fn snapshot_plus_tail_matches_full_replay_and_preserves_logical_state() {
         let path = temp_path("snapshot-tail");
         let snapshot_path = default_snapshot_path(&path);
@@ -10247,6 +11127,336 @@ REDO\t12\tsession-2\t6\t300\t10\n";
         cleanup_journal(&stale_path);
 
         cleanup_journal(&path);
+    }
+
+    #[test]
+    fn leased_project_startup_uses_snapshot_tail_without_writing_an_epoch() {
+        let path = temp_path("readonly-snapshot-tail");
+        let snapshot_path = default_snapshot_path(&path);
+        let mut writer = JournalWriter::create(path.clone(), header("readonly-snapshot-tail"))
+            .expect("synthetic current-schema project must be new");
+        writer
+            .append_sample(sample(
+                "direct-wm-pointer",
+                "readonly-stroke",
+                1,
+                10,
+                Some(100),
+                true,
+                10,
+            ))
+            .unwrap();
+        writer.write_snapshot(&snapshot_path).unwrap();
+        writer
+            .append_sample(sample(
+                "direct-wm-pointer",
+                "readonly-stroke",
+                2,
+                20,
+                Some(200),
+                true,
+                20,
+            ))
+            .unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+
+        let journal_before = fs::read(&path).unwrap();
+        let snapshot_before = fs::read(&snapshot_path).unwrap();
+        let canonical = read_journal(&path).unwrap();
+        let readonly = open_current_schema_readonly(
+            &path,
+            &snapshot_path,
+            startup_batch(
+                "unused-readonly-startup",
+                vec![session_metadata(
+                    "unused-readonly-startup",
+                    "must-not-appear",
+                    "no-write",
+                )],
+            ),
+        );
+        assert_eq!(readonly.reason, ReadOnlyProjectReason::ReadOnlyLease);
+        assert_eq!(readonly.snapshot_disposition, SnapshotDisposition::Used);
+        assert_eq!(readonly.snapshot_tail_records, 1);
+        assert_eq!(readonly.state.as_ref(), &canonical.state);
+        assert_eq!(readonly.state.last_sequence, 2);
+        assert!(
+            !readonly
+                .state
+                .metadata_history
+                .iter()
+                .any(|entry| entry.metadata.key == "must-not-appear")
+        );
+        drop(readonly);
+        assert_eq!(fs::read(&path).unwrap(), journal_before);
+        assert_eq!(fs::read(&snapshot_path).unwrap(), snapshot_before);
+        cleanup_journal(&path);
+    }
+
+    #[test]
+    fn read_only_startup_preserves_torn_source_and_writable_startup_recovers_after_preflight() {
+        let path = temp_path("readonly-torn-startup");
+        let snapshot_path = default_snapshot_path(&path);
+        let mut writer = JournalWriter::create(path.clone(), header("readonly-torn-startup"))
+            .expect("synthetic torn-tail project must be new");
+        writer
+            .append_sample(sample(
+                "direct-wm-pointer",
+                "torn-startup-stroke",
+                1,
+                10,
+                Some(100),
+                true,
+                10,
+            ))
+            .unwrap();
+        writer.write_snapshot(&snapshot_path).unwrap();
+        writer
+            .append_sample(sample(
+                "direct-wm-pointer",
+                "torn-startup-stroke",
+                2,
+                20,
+                Some(200),
+                true,
+                20,
+            ))
+            .unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        let canonical = read_journal(&path).unwrap();
+        let mut torn_file = OpenOptions::new().append(true).open(&path).unwrap();
+        torn_file.write_all(b"synthetic incomplete tail").unwrap();
+        torn_file.sync_all().unwrap();
+        drop(torn_file);
+        let torn_bytes = fs::read(&path).unwrap();
+        let snapshot_bytes = fs::read(&snapshot_path).unwrap();
+        let valid_prefix_bytes = usize::try_from(canonical.recovery.valid_prefix_bytes).unwrap();
+
+        let readonly = open_current_schema_readonly(
+            &path,
+            &snapshot_path,
+            startup_batch("readonly-torn-resume", Vec::new()),
+        );
+        assert!(readonly.recovery.truncated_final_record);
+        assert_eq!(readonly.snapshot_disposition, SnapshotDisposition::Used);
+        assert_eq!(readonly.snapshot_tail_records, 1);
+        assert_eq!(readonly.state.as_ref(), &canonical.state);
+        drop(readonly);
+        assert_eq!(fs::read(&path).unwrap(), torn_bytes);
+        assert_eq!(fs::read(&snapshot_path).unwrap(), snapshot_bytes);
+
+        fs::write(&snapshot_path, b"synthetic malformed snapshot\n").unwrap();
+        let rejected_snapshot_bytes = fs::read(&snapshot_path).unwrap();
+        let rejected = open_current_schema_readonly(
+            &path,
+            &snapshot_path,
+            startup_batch("readonly-corrupt-snapshot", Vec::new()),
+        );
+        assert!(matches!(
+            rejected.snapshot_disposition,
+            SnapshotDisposition::Rejected(_)
+        ));
+        assert_eq!(rejected.state.as_ref(), &canonical.state);
+        drop(rejected);
+        assert_eq!(fs::read(&path).unwrap(), torn_bytes);
+        assert_eq!(fs::read(&snapshot_path).unwrap(), rejected_snapshot_bytes);
+        fs::remove_file(&snapshot_path).unwrap();
+
+        let missing = open_current_schema_readonly(
+            &path,
+            &snapshot_path,
+            startup_batch("readonly-missing-snapshot", Vec::new()),
+        );
+        assert_eq!(missing.snapshot_disposition, SnapshotDisposition::Missing);
+        assert_eq!(missing.state.as_ref(), &canonical.state);
+        drop(missing);
+        assert_eq!(fs::read(&path).unwrap(), torn_bytes);
+        assert!(!snapshot_path.exists());
+
+        let candidate = JournalOpenCandidate::open(path.clone())
+            .expect("writable startup must acquire the exclusive project lease");
+        let mode = candidate
+            .start_current_schema(
+                &snapshot_path,
+                startup_batch(
+                    "writable-torn-resume",
+                    vec![session_metadata(
+                        "writable-torn-resume",
+                        "startup-proof",
+                        "preflighted",
+                    )],
+                ),
+            )
+            .expect("preflighted writable startup must recover the torn tail");
+        let ProjectStartupMode::Writable {
+            mut writer,
+            path: writable_path,
+        } = mode
+        else {
+            panic!("the complete startup batch fits the valid prefix")
+        };
+        assert_eq!(writable_path, path);
+        assert!(writer.recovered_truncated_final_record());
+        writer.flush().unwrap();
+        drop(writer);
+
+        let after = fs::read(&path).unwrap();
+        assert_eq!(
+            &after[..valid_prefix_bytes],
+            &torn_bytes[..valid_prefix_bytes]
+        );
+        assert!(!snapshot_path.exists());
+        let recovered = read_journal(&path).unwrap();
+        assert!(!recovered.recovery.truncated_final_record);
+        assert_eq!(
+            recovered.state.physical_samples,
+            canonical.state.physical_samples
+        );
+        assert_eq!(
+            recovered.state.last_sequence,
+            canonical.state.last_sequence + 2
+        );
+        assert!(recovered.state.session_ids.contains("writable-torn-resume"));
+        assert!(
+            recovered
+                .state
+                .metadata_history
+                .iter()
+                .any(|entry| entry.metadata.key == "startup-proof")
+        );
+        cleanup_journal(&path);
+    }
+
+    #[test]
+    fn startup_write_failure_reopens_verified_partial_prefix_as_read_only() {
+        let path = temp_path("startup-write-failure-readonly");
+        let snapshot_path = default_snapshot_path(&path);
+        let mut writer = JournalWriter::create(path.clone(), header("startup-write-failure"))
+            .expect("startup I/O failure fixture project must be new");
+        writer
+            .append_sample(sample(
+                "direct-wm-pointer",
+                "startup-failure-stroke",
+                1,
+                10,
+                Some(100),
+                true,
+                10,
+            ))
+            .unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        let before_bytes = fs::read(&path).unwrap();
+        let before = read_journal(&path).unwrap();
+
+        let candidate = JournalOpenCandidate::open(path.clone()).unwrap();
+        let mode = candidate
+            .start_current_schema_with_sync_failure_for_test(
+                &snapshot_path,
+                startup_batch(
+                    "partially-written-startup",
+                    vec![session_metadata(
+                        "partially-written-startup",
+                        "startup-metadata-not-reached",
+                        "not-written",
+                    )],
+                ),
+            )
+            .expect("post-preflight startup failure must reopen the verified file prefix");
+        let ProjectStartupMode::ReadOnly(readonly) = mode else {
+            panic!("failed startup write must not report writable success")
+        };
+        assert_eq!(readonly.reason, ReadOnlyProjectReason::StartupWriteFailure);
+        assert_eq!(
+            readonly.state.current_session_id,
+            "partially-written-startup"
+        );
+        assert_eq!(readonly.state.last_sequence, before.state.last_sequence + 1);
+        assert!(
+            !readonly
+                .state
+                .metadata_history
+                .iter()
+                .any(|entry| entry.metadata.key == "startup-metadata-not-reached")
+        );
+        drop(readonly);
+        let after_failed_startup = fs::read(&path).unwrap();
+        assert!(after_failed_startup.len() > before_bytes.len());
+        assert_eq!(
+            &after_failed_startup[..before_bytes.len()],
+            before_bytes.as_slice()
+        );
+        assert_eq!(fs::read(&path).unwrap(), after_failed_startup);
+        cleanup_journal(&path);
+    }
+
+    #[test]
+    fn readonly_file_uses_shared_lease_and_active_writer_conflict_fails_closed() {
+        let path = temp_path("readonly-permission-lease");
+        let mut writer = JournalWriter::create(path.clone(), header("readonly-permission-lease"))
+            .expect("permission fixture project must be new");
+        writer
+            .append_sample(sample(
+                "direct-wm-pointer",
+                "readonly-permission-stroke",
+                1,
+                10,
+                Some(100),
+                true,
+                10,
+            ))
+            .unwrap();
+        drop(writer);
+        let bytes_before = fs::read(&path).unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions).unwrap();
+
+        let candidate = JournalOpenCandidate::open(path.clone())
+            .expect("permission-denied write open must fall back to a stable shared lease");
+        let mode = candidate
+            .start_current_schema(
+                &default_snapshot_path(&path),
+                startup_batch("readonly-permission-resume", Vec::new()),
+            )
+            .unwrap();
+        let ProjectStartupMode::ReadOnly(readonly) = mode else {
+            panic!("filesystem read-only project must not be upgraded to writable mode")
+        };
+        assert_eq!(readonly.reason, ReadOnlyProjectReason::ReadOnlyLease);
+        assert_eq!(readonly.state.physical_samples.len(), 1);
+        drop(readonly);
+        assert_eq!(fs::read(&path).unwrap(), bytes_before);
+        clear_test_readonly_attribute(&path);
+        cleanup_journal(&path);
+
+        let conflict_path = temp_path("readonly-writer-conflict");
+        let writer =
+            JournalWriter::create(conflict_path.clone(), header("readonly-writer-conflict"))
+                .unwrap();
+        let error = match JournalOpenCandidate::open(conflict_path.clone()) {
+            Err(error) => error,
+            Ok(_) => panic!("an active exclusive writer must reject a conflicting project open"),
+        };
+        assert_eq!(error.kind, JournalErrorKind::WriterLeaseBusy);
+        drop(writer);
+        cleanup_journal(&conflict_path);
+    }
+
+    #[test]
+    fn project_open_candidate_fails_missing_and_malformed_complete_sources_without_mutation() {
+        let missing_path = temp_path("project-open-missing");
+        assert!(JournalOpenCandidate::open(missing_path.clone()).is_err());
+        assert!(!missing_path.exists());
+
+        let malformed_path = temp_path("project-open-malformed-complete");
+        let malformed_bytes = b"LASSOINK-JOURNAL\t4\tshort\nMETA\t1\tcomplete-but-invalid\n";
+        fs::write(&malformed_path, malformed_bytes).unwrap();
+        assert!(JournalOpenCandidate::open(malformed_path.clone()).is_err());
+        assert_eq!(fs::read(&malformed_path).unwrap(), malformed_bytes);
+        cleanup_journal(&malformed_path);
     }
 
     #[test]

@@ -88,7 +88,11 @@ jobs:
         run: |
           $env:RUSTUP_TOOLCHAIN = "1.100.0"
           $env:RUSTC = "rustc"
-          cargo +1.100.0 test --locked --workspace -- --include-ignored --test-threads=1 --skip senocr_full_precision_raster_worker_integrates_with_m4_parent --skip senocr_f4_convert_human_correction_export_e2e --skip fixed_synthetic_project_capacity_sanity_hosted_windows --skip practical_direct_project_capacity_hosted_windows --skip guarded_hosted_file_html_preview_fixture_uses_production_exporter_and_publisher
+          cargo +1.100.0 test --locked --workspace -- --include-ignored --test-threads=1 --skip full_record_cap_open_project_renders_read_only_without_changing_source --skip senocr_full_precision_raster_worker_integrates_with_m4_parent --skip senocr_f4_convert_human_correction_export_e2e --skip fixed_synthetic_project_capacity_sanity_hosted_windows --skip practical_direct_project_capacity_hosted_windows --skip guarded_hosted_file_html_preview_fixture_uses_production_exporter_and_publisher
+
+      - name: Run full-cap read-only project open in an isolated Winit process
+        shell: pwsh
+        run: cargo +1.100.0 test --locked --workspace full_record_cap_open_project_renders_read_only_without_changing_source -- --ignored --test-threads=1
 
   raster-reference-protocol:
     name: Test stdlib Raster worker protocol helpers
@@ -136,6 +140,7 @@ jobs:
       (github.event.pull_request.head.ref == 'feat/document-exports' ||
        github.event.pull_request.head.ref == 'feat/project-workflow' ||
        github.event.pull_request.head.ref == 'fix/project-capacity-recovery' ||
+       github.event.pull_request.head.ref == 'feat/project-load-recovery' ||
        github.event.pull_request.head.ref == 'feat/benchmark-fidelity' ||
        github.event.pull_request.head.ref == 'feat/benchmark-observability' ||
        github.event.pull_request.head.ref == 'feat/benchmark-resources' ||
@@ -170,7 +175,7 @@ jobs:
           if ($env:LASSOINK_RUN_SENOCR_CPU_COMPAT -cne '1') { throw 'Explicit opt-in is required.' }
           if ($env:LASSOINK_RUN_SENOCR_M4_E2E -cne '1') { throw 'Explicit M4 worker E2E opt-in is required.' }
           if ($env:EXPECTED_HEAD_SHA -notmatch '^[0-9a-f]{40}$') { throw 'Exact head SHA is invalid.' }
-          $allowedHeadRefs = @('feat/document-exports', 'feat/project-workflow', 'fix/project-capacity-recovery', 'feat/benchmark-fidelity', 'feat/benchmark-observability', 'feat/benchmark-resources', 'feat/experimental-convert')
+          $allowedHeadRefs = @('feat/document-exports', 'feat/project-workflow', 'fix/project-capacity-recovery', 'feat/project-load-recovery', 'feat/benchmark-fidelity', 'feat/benchmark-observability', 'feat/benchmark-resources', 'feat/experimental-convert')
           if ($env:EXPECTED_HEAD_REPOSITORY -cne 'Herzchens/LassoInk' -or $env:EXPECTED_HEAD_REF -cnotin $allowedHeadRefs -or $env:GITHUB_HEAD_REF -cne $env:EXPECTED_HEAD_REF) { throw 'Pull request source guard failed.' }
 
       - name: Check out exact PR head or pushed commit
@@ -322,7 +327,7 @@ jobs:
           LASSOINK_SENOCR_ASSET_ROOT: '${{ runner.temp }}\lasso-senocr-worker-assets'
           LASSOINK_SENOCR_E2E_SHARED_DIR: '${{ runner.temp }}\lasso-senocr-worker-e2e'
           LASSOINK_SENOCR_APNG_FIXTURE: '${{ runner.temp }}\senocr-apng-negative.png'
-          LASSOINK_SENOCR_EXPORT_PROOF_ENABLED: ${{ (github.event.pull_request.head.ref == 'feat/document-exports' || github.event.pull_request.head.ref == 'feat/project-workflow' || github.event.pull_request.head.ref == 'fix/project-capacity-recovery') && '1' || '0' }}
+          LASSOINK_SENOCR_EXPORT_PROOF_ENABLED: ${{ (github.event.pull_request.head.ref == 'feat/document-exports' || github.event.pull_request.head.ref == 'feat/project-workflow' || github.event.pull_request.head.ref == 'fix/project-capacity-recovery' || github.event.pull_request.head.ref == 'feat/project-load-recovery') && '1' || '0' }}
           LASSOINK_SENOCR_PRODUCTION_EXPORT_OUT: '${{ runner.temp }}\lassoink-senocr-production-export'
           LASSOINK_SENOCR_EXPORT_PROOF_DIR: '${{ runner.temp }}\lassoink-senocr-production-export-proof'
           HF_HUB_DISABLE_TELEMETRY: '1'
@@ -338,7 +343,7 @@ jobs:
         run: cargo +1.100.0 test --locked --workspace senocr_full_precision_raster_worker_integrates_with_m4_parent -- --ignored --test-threads=1
 
       - name: Set up signed Temurin for production PDF proof
-        if: github.event.pull_request.head.ref == 'feat/document-exports' || github.event.pull_request.head.ref == 'feat/project-workflow' || github.event.pull_request.head.ref == 'fix/project-capacity-recovery'
+        if: github.event.pull_request.head.ref == 'feat/document-exports' || github.event.pull_request.head.ref == 'feat/project-workflow' || github.event.pull_request.head.ref == 'fix/project-capacity-recovery' || github.event.pull_request.head.ref == 'feat/project-load-recovery'
         uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
         with:
           distribution: temurin
@@ -349,7 +354,7 @@ jobs:
           force-download: true
 
       - name: Download and verify pinned PDFBox for production PDF proof
-        if: github.event.pull_request.head.ref == 'feat/document-exports' || github.event.pull_request.head.ref == 'feat/project-workflow' || github.event.pull_request.head.ref == 'fix/project-capacity-recovery'
+        if: github.event.pull_request.head.ref == 'feat/document-exports' || github.event.pull_request.head.ref == 'feat/project-workflow' || github.event.pull_request.head.ref == 'fix/project-capacity-recovery' || github.event.pull_request.head.ref == 'feat/project-load-recovery'
         shell: pwsh
         run: |
           $runnerTemp = [IO.Path]::GetFullPath($env:RUNNER_TEMP)
@@ -377,7 +382,7 @@ jobs:
           LASSOINK_EXPECTED_HEAD_REF: ${{ github.event.pull_request.head.ref || '' }}
           LASSOINK_SENOCR_ASSET_ROOT: '${{ runner.temp }}\lasso-senocr-worker-assets'
           LASSOINK_SENOCR_E2E_SHARED_DIR: '${{ runner.temp }}\lasso-senocr-worker-e2e'
-          LASSOINK_SENOCR_EXPORT_PROOF_ENABLED: ${{ (github.event.pull_request.head.ref == 'feat/document-exports' || github.event.pull_request.head.ref == 'feat/project-workflow' || github.event.pull_request.head.ref == 'fix/project-capacity-recovery') && '1' || '0' }}
+          LASSOINK_SENOCR_EXPORT_PROOF_ENABLED: ${{ (github.event.pull_request.head.ref == 'feat/document-exports' || github.event.pull_request.head.ref == 'feat/project-workflow' || github.event.pull_request.head.ref == 'fix/project-capacity-recovery' || github.event.pull_request.head.ref == 'feat/project-load-recovery') && '1' || '0' }}
           LASSOINK_SENOCR_PRODUCTION_EXPORT_OUT: '${{ runner.temp }}\lassoink-senocr-production-export'
           LASSOINK_SENOCR_EXPORT_PROOF_DIR: '${{ runner.temp }}\lassoink-senocr-production-export-proof'
           HF_HUB_DISABLE_TELEMETRY: '1'
@@ -393,7 +398,7 @@ jobs:
         run: cargo +1.100.0 test --locked --workspace senocr_f4_convert_human_correction_export_e2e -- --ignored --test-threads=1
 
       - name: Independently inspect actual production DOCX and PDF outputs
-        if: github.event.pull_request.head.ref == 'feat/document-exports' || github.event.pull_request.head.ref == 'feat/project-workflow' || github.event.pull_request.head.ref == 'fix/project-capacity-recovery'
+        if: github.event.pull_request.head.ref == 'feat/document-exports' || github.event.pull_request.head.ref == 'feat/project-workflow' || github.event.pull_request.head.ref == 'fix/project-capacity-recovery' || github.event.pull_request.head.ref == 'feat/project-load-recovery'
         shell: pwsh
         run: |
           $runnerTemp = [IO.Path]::GetFullPath($env:RUNNER_TEMP)
@@ -680,7 +685,8 @@ jobs:
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.base.ref == 'main' &&
-      github.event.pull_request.head.ref == 'fix/project-capacity-recovery'
+      (github.event.pull_request.head.ref == 'fix/project-capacity-recovery' ||
+       github.event.pull_request.head.ref == 'feat/project-load-recovery')
     needs: verify
     runs-on: windows-2025
     timeout-minutes: 40
@@ -707,7 +713,7 @@ jobs:
           if ($env:EXPECTED_EVENT -cne 'pull_request') { throw 'Pull request event is required.' }
           if ($env:EXPECTED_HEAD_REPOSITORY -cne 'Herzchens/LassoInk') { throw 'Same-repository PR head is required.' }
           if ($env:EXPECTED_BASE_REF -cne 'main') { throw 'The PR base must be main.' }
-          if ($env:EXPECTED_HEAD_REF -cne 'fix/project-capacity-recovery') { throw 'The capacity proof requires the owned recovery branch.' }
+          if ($env:EXPECTED_HEAD_REF -cnotin @('fix/project-capacity-recovery', 'feat/project-load-recovery')) { throw 'The capacity proof requires an owned project recovery branch.' }
           if ($env:GITHUB_HEAD_REF -cne $env:EXPECTED_HEAD_REF) { throw 'GitHub head ref differs from the guarded ref.' }
           if ($env:EXPECTED_HEAD_SHA -notmatch '^[0-9a-f]{40}$') { throw 'Exact PR head SHA is invalid.' }
           if ($env:CI -cne 'true' -or $env:GITHUB_ACTIONS -cne 'true') { throw 'GitHub Actions guard failed.' }

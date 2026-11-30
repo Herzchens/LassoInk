@@ -31,12 +31,13 @@ use convert::{
     projection_from_execution, same_generated_raster_output,
 };
 use correction::{CorrectionSession, CorrectionTextEditor};
+#[cfg(test)]
+use journal::read_journal;
 use journal::{
-    EditCommand, JournalEvent, JournalHeader, JournalMetadata, JournalRecord, JournalReplayState,
-    JournalStorageLimit, JournalWriter, MetadataScope, RegionCorrectionActionV1,
-    StoredRecognitionProjection, StrokeInterruptionReason, StrokeViewFrame,
-    migrate_schema_one_to_four, migrate_schema_three_to_four, migrate_schema_two_to_four,
-    read_journal,
+    EditCommand, JournalEvent, JournalHeader, JournalMetadata, JournalOpenCandidate, JournalRecord,
+    JournalReplayState, JournalStorageLimit, JournalWriter, MetadataScope, ProjectStartupMode,
+    RegionCorrectionActionV1, StartupSessionBatch, StoredRecognitionProjection,
+    StrokeInterruptionReason, StrokeViewFrame, default_snapshot_path,
 };
 use process_cpu::{
     PROCESS_CPU_SCOPE, measure as measure_process_cpu, snapshot as process_cpu_snapshot,
@@ -50,6 +51,8 @@ use provider_protocol::{
     ProviderWorkerPoll, RecognitionRequestV1, validate_result_for_current_view,
 };
 use session::{SessionWriter, default_session_path, read_report};
+#[cfg(test)]
+use std::sync::atomic::AtomicU8;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
@@ -151,6 +154,7 @@ struct ProbeApp {
     session_writer_failed: bool,
     diagnostics_status: Option<String>,
     project_writer: Option<ProjectWriterHandle>,
+    read_only_project: Option<journal::ReadOnlyProject>,
     project_path: PathBuf,
     project_journal_id: String,
     local_convert_provider: Option<LocalConvertProviderV1>,
@@ -168,6 +172,8 @@ struct ProbeApp {
     project_capacity_close_choice_override: Option<project_dialog::CloseChoice>,
     #[cfg(test)]
     project_window_launch_override: Option<Vec<bool>>,
+    #[cfg(test)]
+    read_only_gui_observed: Option<Arc<AtomicU8>>,
     correction_session: Option<CorrectionSession>,
     pending_correction: Option<PendingCorrectionWrite>,
     pending_export: Option<PendingExport>,
@@ -335,6 +341,8 @@ struct RunOptions {
     controlled_stall_ms: Option<u64>,
     provider_config_path: Option<PathBuf>,
     provider_selection_id: Option<String>,
+    #[cfg(test)]
+    read_only_gui_observed: Option<Arc<AtomicU8>>,
 }
 
 struct PendingConvert {
@@ -356,6 +364,35 @@ struct PendingExportProjectionContext {
     ink_binding: journal::ProjectionInkBindingV1,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ReadOnlyExportSnapshotIdentity {
+    journal_id: String,
+    schema_version: u32,
+    source_prefix_bytes: u64,
+    source_prefix_fingerprint: u64,
+    source_file_bytes: u64,
+    source_last_sequence: u64,
+    source_logical_revision: u64,
+}
+
+impl ReadOnlyExportSnapshotIdentity {
+    fn from_project(project: &journal::ReadOnlyProject) -> Self {
+        Self {
+            journal_id: project.header.journal_id.clone(),
+            schema_version: project.schema_version,
+            source_prefix_bytes: project.valid_prefix_bytes,
+            source_prefix_fingerprint: project.prefix_fingerprint,
+            source_file_bytes: project.file_bytes,
+            source_last_sequence: project.state.last_sequence,
+            source_logical_revision: project.state.logical_revision,
+        }
+    }
+
+    fn matches_project(&self, project: &journal::ReadOnlyProject) -> bool {
+        self == &Self::from_project(project)
+    }
+}
+
 #[derive(Clone, Debug)]
 enum PendingExportSource {
     Projection {
@@ -367,6 +404,10 @@ enum PendingExportSource {
     InkOnly {
         prior_projection: Option<PendingExportProjectionContext>,
     },
+    ReadOnlyVerified {
+        snapshot: ReadOnlyExportSnapshotIdentity,
+        source: Box<PendingExportSource>,
+    },
 }
 
 struct PendingExport {
@@ -374,6 +415,7 @@ struct PendingExport {
     target_path: PathBuf,
     formats: export::ExportFormats,
     source: PendingExportSource,
+    read_only_lease: Option<journal::ReadOnlyLeaseToken>,
     selected_strokes: Vec<journal::StrokeRef>,
     project_generation: u64,
     view_generation: u64,
@@ -400,7 +442,11 @@ fn export_context_matches(
     ink_binding: Option<&journal::ProjectionInkBindingV1>,
     selected_strokes: Option<&[journal::StrokeRef]>,
 ) -> bool {
-    let source_matches = match &pending.source {
+    let source = match &pending.source {
+        PendingExportSource::ReadOnlyVerified { source, .. } => source.as_ref(),
+        source => source,
+    };
+    let source_matches = match source {
         PendingExportSource::Projection {
             projection_id: expected_projection_id,
             ink_binding: expected_binding,
@@ -418,11 +464,19 @@ fn export_context_matches(
                 _ => false,
             }
         }
+        PendingExportSource::ReadOnlyVerified { .. } => false,
     };
     pending.project_generation == project_generation
         && pending.view_generation == view_generation
         && source_matches
         && selected_strokes == Some(pending.selected_strokes.as_slice())
+}
+
+fn unwrap_export_state(state: Arc<journal::JournalReplayState>) -> journal::JournalReplayState {
+    match Arc::try_unwrap(state) {
+        Ok(state) => state,
+        Err(state) => state.as_ref().clone(),
+    }
 }
 
 enum PendingConvertPhase {
@@ -1254,6 +1308,17 @@ fn correction_action_hit_targets(
         ("[Save]", CorrectionPaneAction::Save),
         ("[Reset]", CorrectionPaneAction::Reset),
         ("[Cancel]", CorrectionPaneAction::Cancel),
+        ("[Copy]", CorrectionPaneAction::Copy),
+        ("[Export]", CorrectionPaneAction::Export),
+    ];
+    measured_action_hit_targets(label, &labels, measurements)
+}
+
+fn read_only_correction_action_hit_targets(
+    label: &str,
+    measurements: &mut GdiTextAdvanceCache,
+) -> io::Result<Vec<(Range<i32>, CorrectionPaneAction)>> {
+    let labels = [
         ("[Copy]", CorrectionPaneAction::Copy),
         ("[Export]", CorrectionPaneAction::Export),
     ];
@@ -2414,6 +2479,22 @@ impl ProbeApp {
     }
 
     fn set_canvas_tool(&mut self, tool: CanvasTool) {
+        if self.read_only_project.is_some() {
+            if tool != CanvasTool::Select {
+                self.canvas_status =
+                    "Only selection is available in the verified read-only project view".to_owned();
+                self.request_redraw();
+                return;
+            }
+            self.canvas_tool_gesture_tracker.cancel_all();
+            self.canvas_scene.set_tool(CanvasTool::Select);
+            self.canvas_selection_drag_start = None;
+            self.canvas_move_drag_start = None;
+            self.canvas_scene.set_selection_rect(None);
+            self.canvas_status = "Read-only selection; project ink is unchanged".to_owned();
+            self.request_redraw();
+            return;
+        }
         if self.canvas_scene.tool() != tool {
             self.interrupt_active_canvas_strokes(StrokeInterruptionReason::CanvasToolChanged);
             self.canvas_tool_gesture_tracker.cancel_all();
@@ -2450,6 +2531,12 @@ impl ProbeApp {
         #[cfg(test)]
         {
             self.last_provider_error_code = None;
+        }
+        if self.read_only_project.is_some() {
+            self.canvas_status =
+                "Convert is unavailable in the verified read-only project view".to_owned();
+            self.request_redraw();
+            return;
         }
         if self.pending_convert.is_some() {
             self.cancel_convert("Convert canceled by the user".to_owned());
@@ -2594,6 +2681,15 @@ impl ProbeApp {
     fn export_context_is_current(&self, pending: &PendingExport) -> bool {
         let session = self.correction_session.as_ref();
         let selected_strokes = self.canvas_scene.selected_targets().ok();
+        let read_only_context_matches = match &pending.source {
+            PendingExportSource::ReadOnlyVerified { snapshot, .. } => self
+                .read_only_project
+                .as_ref()
+                .is_some_and(|project| snapshot.matches_project(project)),
+            PendingExportSource::Projection { .. } | PendingExportSource::InkOnly { .. } => {
+                self.read_only_project.is_none()
+            }
+        };
         export_context_matches(
             pending,
             self.project_generation,
@@ -2601,7 +2697,7 @@ impl ProbeApp {
             session.map(|session| session.projection_id()),
             session.map(|session| &session.projection().ink),
             selected_strokes.as_deref(),
-        )
+        ) && read_only_context_matches
     }
 
     fn cancel_stale_export(&self) {
@@ -2679,6 +2775,7 @@ impl ProbeApp {
 
     fn correction_pane_layout(&mut self) -> io::Result<CorrectionPaneLayout> {
         self.refresh_pane_text_measurement_target()?;
+        let read_only = self.read_only_project.is_some();
         let text_width = self.correction_pane_text_width_px();
         let mut layout = CorrectionPaneLayout {
             lines: Vec::new(),
@@ -2812,6 +2909,8 @@ impl ProbeApp {
                 &mut layout,
                 if self.pending_correction.is_some() {
                     "Draft (save pending; editing paused):".to_owned()
+                } else if read_only {
+                    "Saved correction (read-only; Copy is available):".to_owned()
                 } else {
                     "Draft (click to edit):".to_owned()
                 },
@@ -2851,7 +2950,12 @@ impl ProbeApp {
             append_pane_line(&mut layout, "No stored projection is open.".to_owned());
             append_pane_line(
                 &mut layout,
-                "Select committed ink and press F4 to convert.".to_owned(),
+                if read_only {
+                    "Select committed ink to view, copy, or export; Convert is unavailable."
+                        .to_owned()
+                } else {
+                    "Select committed ink and press F4 to convert.".to_owned()
+                },
             );
             append_pane_line(
                 &mut layout,
@@ -2874,46 +2978,60 @@ impl ProbeApp {
             &mut self.pane_text_measurements,
         )?;
 
-        let action_label = "[Convert] [Save] [Reset] [Cancel] [Copy] [Export]";
+        let action_label = if read_only {
+            "[Copy] [Export]"
+        } else {
+            "[Convert] [Save] [Reset] [Cancel] [Copy] [Export]"
+        };
         let action_row = append_pane_line(&mut layout, action_label.to_owned());
         layout.action_row = Some(action_row);
-        layout.action_hit_targets =
-            correction_action_hit_targets(action_label, &mut self.pane_text_measurements)?;
+        layout.action_hit_targets = if read_only {
+            read_only_correction_action_hit_targets(action_label, &mut self.pane_text_measurements)?
+        } else {
+            correction_action_hit_targets(action_label, &mut self.pane_text_measurements)?
+        };
 
-        append_pane_line(
-            &mut layout,
-            "Local provider setup (in memory only):".to_owned(),
-        );
-        let (provider_path_line, mut provider_path_layout) = inline_text_editor_line(
-            "Config path: ",
-            &self.provider_config_path_editor,
-            InlineEditorField::ProviderConfigPath,
-            text_width,
-            &mut self.pane_text_measurements,
-        )?;
-        let provider_path_row = append_pane_line(&mut layout, provider_path_line);
-        provider_path_layout.row_index = provider_path_row;
-        layout.provider_path_row = Some(provider_path_row);
-        layout.inline_editor_rows.push(provider_path_layout);
-        let (provider_id_line, mut provider_id_layout) = inline_text_editor_line(
-            "Provider ID: ",
-            &self.provider_id_editor,
-            InlineEditorField::ProviderId,
-            text_width,
-            &mut self.pane_text_measurements,
-        )?;
-        let provider_id_row = append_pane_line(&mut layout, provider_id_line);
-        provider_id_layout.row_index = provider_id_row;
-        layout.provider_id_row = Some(provider_id_row);
-        layout.inline_editor_rows.push(provider_id_layout);
-        layout.load_config_row = Some(append_pane_line(
-            &mut layout,
-            if self.local_convert_provider.is_some() {
-                "[Load config] loaded".to_owned()
-            } else {
-                "[Load config] click to load".to_owned()
-            },
-        ));
+        if read_only {
+            append_pane_line(
+                &mut layout,
+                "Provider setup is disabled in read-only mode.".to_owned(),
+            );
+        } else {
+            append_pane_line(
+                &mut layout,
+                "Local provider setup (in memory only):".to_owned(),
+            );
+            let (provider_path_line, mut provider_path_layout) = inline_text_editor_line(
+                "Config path: ",
+                &self.provider_config_path_editor,
+                InlineEditorField::ProviderConfigPath,
+                text_width,
+                &mut self.pane_text_measurements,
+            )?;
+            let provider_path_row = append_pane_line(&mut layout, provider_path_line);
+            provider_path_layout.row_index = provider_path_row;
+            layout.provider_path_row = Some(provider_path_row);
+            layout.inline_editor_rows.push(provider_path_layout);
+            let (provider_id_line, mut provider_id_layout) = inline_text_editor_line(
+                "Provider ID: ",
+                &self.provider_id_editor,
+                InlineEditorField::ProviderId,
+                text_width,
+                &mut self.pane_text_measurements,
+            )?;
+            let provider_id_row = append_pane_line(&mut layout, provider_id_line);
+            provider_id_layout.row_index = provider_id_row;
+            layout.provider_id_row = Some(provider_id_row);
+            layout.inline_editor_rows.push(provider_id_layout);
+            layout.load_config_row = Some(append_pane_line(
+                &mut layout,
+                if self.local_convert_provider.is_some() {
+                    "[Load config] loaded".to_owned()
+                } else {
+                    "[Load config] click to load".to_owned()
+                },
+            ));
+        }
         let (export_path_line, mut export_path_layout) = inline_text_editor_line(
             "Export folder: ",
             &self.export_path_editor,
@@ -3126,6 +3244,17 @@ impl ProbeApp {
     }
 
     fn set_correction_focus(&mut self, focus: CorrectionPaneFocus) -> bool {
+        if self.read_only_project.is_some()
+            && matches!(
+                focus,
+                CorrectionPaneFocus::ProviderConfigPath | CorrectionPaneFocus::ProviderId
+            )
+        {
+            self.correction_panel_status =
+                "Provider setup is disabled in the verified read-only project view.".to_owned();
+            self.request_redraw();
+            return false;
+        }
         if self.focused_ime_preedit_active() {
             self.correction_panel_status =
                 "Finish or explicitly cancel the active IME composition before moving the text caret."
@@ -3148,7 +3277,8 @@ impl ProbeApp {
                 self.request_redraw();
                 return false;
             }
-            if let Some(session) = self.correction_session.as_mut()
+            if self.read_only_project.is_none()
+                && let Some(session) = self.correction_session.as_mut()
                 && session.prepare_editor_for_edit().is_err()
             {
                 self.correction_panel_status =
@@ -3160,7 +3290,11 @@ impl ProbeApp {
         self.correction_focus = focus;
         let has_window = self.window.is_some();
         if let Some(window) = self.window.as_ref() {
-            window.set_ime_allowed(focus.is_text_field());
+            window.set_ime_allowed(
+                focus.is_text_field()
+                    && (self.read_only_project.is_none()
+                        || focus == CorrectionPaneFocus::ExportPath),
+            );
         }
         if has_window && focus.is_text_field() {
             self.update_ime_cursor_area();
@@ -3198,7 +3332,7 @@ impl ProbeApp {
         if self.correction_editor_browse_mode {
             self.correction_editor_browse_mode = false;
             if let Some(window) = self.window.as_ref() {
-                window.set_ime_allowed(true);
+                window.set_ime_allowed(self.read_only_project.is_none());
             }
         }
         Ok(())
@@ -3228,6 +3362,14 @@ impl ProbeApp {
     }
 
     fn update_ime_cursor_area(&mut self) {
+        if self.read_only_project.is_some()
+            && self.correction_focus != CorrectionPaneFocus::ExportPath
+        {
+            if let Some(window) = self.window.as_ref() {
+                window.set_ime_allowed(false);
+            }
+            return;
+        }
         if self.correction_focus == CorrectionPaneFocus::CorrectionEditor
             && self.correction_editor_browse_mode
         {
@@ -3338,6 +3480,19 @@ impl ProbeApp {
     }
 
     fn focused_insert_text(&mut self, text: &str) {
+        if self.read_only_project.is_some()
+            && matches!(
+                self.correction_focus,
+                CorrectionPaneFocus::CorrectionEditor
+                    | CorrectionPaneFocus::ProviderConfigPath
+                    | CorrectionPaneFocus::ProviderId
+            )
+        {
+            self.correction_panel_status =
+                "Text editing is disabled in the verified read-only project view.".to_owned();
+            self.request_redraw();
+            return;
+        }
         if self.correction_focus.is_text_field() && !self.prepare_focused_text_input() {
             return;
         }
@@ -3371,6 +3526,14 @@ impl ProbeApp {
     }
 
     fn focused_insert_newline(&mut self) {
+        if self.read_only_project.is_some()
+            && self.correction_focus == CorrectionPaneFocus::CorrectionEditor
+        {
+            self.correction_panel_status =
+                "Correction editing is disabled in the verified read-only project view.".to_owned();
+            self.request_redraw();
+            return;
+        }
         if matches!(
             self.correction_focus,
             CorrectionPaneFocus::ProviderConfigPath | CorrectionPaneFocus::ProviderId
@@ -3406,6 +3569,19 @@ impl ProbeApp {
     }
 
     fn focused_delete(&mut self, backward: bool) {
+        if self.read_only_project.is_some()
+            && matches!(
+                self.correction_focus,
+                CorrectionPaneFocus::CorrectionEditor
+                    | CorrectionPaneFocus::ProviderConfigPath
+                    | CorrectionPaneFocus::ProviderId
+            )
+        {
+            self.correction_panel_status =
+                "Text editing is disabled in the verified read-only project view.".to_owned();
+            self.request_redraw();
+            return;
+        }
         if matches!(
             self.correction_focus,
             CorrectionPaneFocus::ProviderConfigPath | CorrectionPaneFocus::ProviderId
@@ -3833,6 +4009,52 @@ impl ProbeApp {
         if !should_process_focused_text_key(event.state, event.repeat) {
             return true;
         }
+        if self.read_only_project.is_some() {
+            match self.correction_focus {
+                CorrectionPaneFocus::CorrectionEditor => {
+                    let control = self.canvas_modifiers.control_key();
+                    let shift = self.canvas_modifiers.shift_key();
+                    match event.physical_key {
+                        PhysicalKey::Code(KeyCode::Escape) => {
+                            self.set_correction_focus(CorrectionPaneFocus::None);
+                        }
+                        PhysicalKey::Code(KeyCode::ArrowLeft) => {
+                            self.focused_move_cursor(false, shift)
+                        }
+                        PhysicalKey::Code(KeyCode::ArrowRight) => {
+                            self.focused_move_cursor(true, shift)
+                        }
+                        PhysicalKey::Code(KeyCode::ArrowUp) => {
+                            self.focused_move_vertical(false, shift)
+                        }
+                        PhysicalKey::Code(KeyCode::ArrowDown) => {
+                            self.focused_move_vertical(true, shift)
+                        }
+                        PhysicalKey::Code(KeyCode::Home) => {
+                            self.focused_move_line_edge(false, shift)
+                        }
+                        PhysicalKey::Code(KeyCode::End) => self.focused_move_line_edge(true, shift),
+                        PhysicalKey::Code(KeyCode::KeyA) if control => self.focused_select_all(),
+                        PhysicalKey::Code(KeyCode::KeyC) if control => self.copy_focused_text(),
+                        _ => {
+                            self.correction_panel_status =
+                                "Correction text is read-only; use Copy to copy saved text."
+                                    .to_owned();
+                            self.request_redraw();
+                        }
+                    }
+                    return true;
+                }
+                CorrectionPaneFocus::ProviderConfigPath | CorrectionPaneFocus::ProviderId => {
+                    self.correction_panel_status =
+                        "Provider setup is disabled in the verified read-only project view."
+                            .to_owned();
+                    self.request_redraw();
+                    return true;
+                }
+                CorrectionPaneFocus::ExportPath | CorrectionPaneFocus::None => {}
+            }
+        }
         if self.correction_focus == CorrectionPaneFocus::CorrectionEditor
             && self.pending_correction.is_some()
         {
@@ -3943,6 +4165,14 @@ impl ProbeApp {
         if !self.correction_focus.is_text_field() {
             return;
         }
+        if self.read_only_project.is_some()
+            && self.correction_focus != CorrectionPaneFocus::ExportPath
+        {
+            self.correction_panel_status =
+                "IME text entry is disabled in the verified read-only project view.".to_owned();
+            self.request_redraw();
+            return;
+        }
         if !self.prepare_focused_text_input() {
             return;
         }
@@ -4046,6 +4276,14 @@ impl ProbeApp {
     }
 
     fn focused_undo_redo(&mut self, redo: bool) {
+        if self.read_only_project.is_some()
+            && self.correction_focus != CorrectionPaneFocus::ExportPath
+        {
+            self.correction_panel_status =
+                "Text editing is disabled in the verified read-only project view.".to_owned();
+            self.request_redraw();
+            return;
+        }
         let changed = match self.correction_focus {
             CorrectionPaneFocus::CorrectionEditor if self.pending_correction.is_none() => self
                 .correction_session
@@ -4119,6 +4357,12 @@ impl ProbeApp {
     }
 
     fn load_local_provider_from_pane(&mut self) {
+        if self.read_only_project.is_some() {
+            self.correction_panel_status =
+                "Provider setup is disabled in the verified read-only project view".to_owned();
+            self.request_redraw();
+            return;
+        }
         if self.has_active_ime_preedit() {
             self.correction_panel_status =
                 "Finish or explicitly cancel the active IME composition before loading provider settings."
@@ -4174,6 +4418,22 @@ impl ProbeApp {
             CorrectionPaneAction::NewProject | CorrectionPaneAction::OpenProject
         ) {
             self.launch_project_window(action == CorrectionPaneAction::OpenProject);
+            return;
+        }
+        if self.read_only_project.is_some()
+            && !matches!(
+                action,
+                CorrectionPaneAction::Copy
+                    | CorrectionPaneAction::Export
+                    | CorrectionPaneAction::ToggleMarkdown
+                    | CorrectionPaneAction::ToggleHtml
+                    | CorrectionPaneAction::ToggleDocx
+                    | CorrectionPaneAction::TogglePdf
+            )
+        {
+            self.correction_panel_status =
+                "This verified project is read-only; editing and Convert are disabled.".to_owned();
+            self.request_redraw();
             return;
         }
         if self.deferred_capture_batch.is_some() {
@@ -4430,7 +4690,7 @@ impl ProbeApp {
             self.cancel_export();
             return;
         }
-        if self.project_writer.is_none()
+        if (self.project_writer.is_none() && self.read_only_project.is_none())
             || self.project_incomplete_reason.is_some()
             || self.pending_convert.is_some()
             || self.pending_correction.is_some()
@@ -4475,27 +4735,36 @@ impl ProbeApp {
                 return;
             }
         };
-        let source = match self.correction_session.as_ref() {
+        let (source, ink_only) = match self.correction_session.as_ref() {
             Some(session)
                 if export::selected_strokes_match_binding(
                     &selected_strokes,
                     &session.projection().ink.selected_strokes,
                 ) =>
             {
-                PendingExportSource::Projection {
-                    projection_id: session.projection_id().to_owned(),
-                    ink_binding: session.projection().ink.clone(),
-                }
+                (
+                    PendingExportSource::Projection {
+                        projection_id: session.projection_id().to_owned(),
+                        ink_binding: session.projection().ink.clone(),
+                    },
+                    false,
+                )
             }
-            Some(session) => PendingExportSource::InkOnly {
-                prior_projection: Some(PendingExportProjectionContext {
-                    projection_id: session.projection_id().to_owned(),
-                    ink_binding: session.projection().ink.clone(),
-                }),
-            },
-            None => PendingExportSource::InkOnly {
-                prior_projection: None,
-            },
+            Some(session) => (
+                PendingExportSource::InkOnly {
+                    prior_projection: Some(PendingExportProjectionContext {
+                        projection_id: session.projection_id().to_owned(),
+                        ink_binding: session.projection().ink.clone(),
+                    }),
+                },
+                true,
+            ),
+            None => (
+                PendingExportSource::InkOnly {
+                    prior_projection: None,
+                },
+                true,
+            ),
         };
         let target_path = PathBuf::from(self.export_path_editor.text());
         if !export::is_absolute_local_target(&target_path) {
@@ -4509,6 +4778,48 @@ impl ProbeApp {
             self.request_redraw();
             return;
         };
+        let read_only_snapshot = self
+            .read_only_project
+            .as_ref()
+            .map(ReadOnlyExportSnapshotIdentity::from_project);
+        let read_only_lease = self
+            .read_only_project
+            .as_ref()
+            .map(journal::ReadOnlyProject::lease_token);
+        let source = if let Some(snapshot) = read_only_snapshot {
+            PendingExportSource::ReadOnlyVerified {
+                snapshot,
+                source: Box::new(source),
+            }
+        } else {
+            source
+        };
+        if let Some(read_only_state) = self
+            .read_only_project
+            .as_ref()
+            .map(|project| Arc::clone(&project.state))
+        {
+            self.pending_export = Some(PendingExport {
+                batch_id,
+                target_path,
+                formats,
+                source,
+                read_only_lease,
+                selected_strokes,
+                project_generation: self.project_generation,
+                view_generation: self.convert_view_generation,
+                cancelled: Arc::new(AtomicBool::new(false)),
+                result_receiver: None,
+                worker: None,
+                completed_result: None,
+            });
+            self.correction_panel_status = format!(
+                "Read-only ink {} export queued from the frozen validated replay.",
+                formats.selected_names()
+            );
+            self.start_export_worker(batch_id, read_only_state);
+            return;
+        }
         let snapshot_result = self
             .project_writer
             .as_mut()
@@ -4519,12 +4830,12 @@ impl ProbeApp {
                     "Project writer is unavailable; export was not started.".to_owned();
             }
             Some(Ok(())) => {
-                let ink_only = matches!(&source, PendingExportSource::InkOnly { .. });
                 self.pending_export = Some(PendingExport {
                     batch_id,
                     target_path,
                     formats,
                     source,
+                    read_only_lease: None,
                     selected_strokes,
                     project_generation: self.project_generation,
                     view_generation: self.convert_view_generation,
@@ -4566,13 +4877,13 @@ impl ProbeApp {
         }
     }
 
-    fn start_export_worker(&mut self, batch_id: u64, state: journal::JournalReplayState) {
+    fn start_export_worker(&mut self, batch_id: u64, state: Arc<journal::JournalReplayState>) {
         let Some(pending) = self.pending_export.as_ref() else {
-            self.handle_convert_snapshot(batch_id, state);
+            self.handle_convert_snapshot(batch_id, unwrap_export_state(state));
             return;
         };
         if pending.batch_id != batch_id || pending.result_receiver.is_some() {
-            self.handle_convert_snapshot(batch_id, state);
+            self.handle_convert_snapshot(batch_id, unwrap_export_state(state));
             return;
         }
         if pending.cancelled.load(Ordering::Acquire)
@@ -4589,12 +4900,17 @@ impl ProbeApp {
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         let target_path = pending.target_path.clone();
         let formats = pending.formats;
-        let source = pending.source.clone();
+        let source = match pending.source.clone() {
+            PendingExportSource::ReadOnlyVerified { source, .. } => *source,
+            source => source,
+        };
+        let read_only_lease = pending.read_only_lease.clone();
         let selected_strokes = pending.selected_strokes.clone();
         let cancelled = Arc::clone(&pending.cancelled);
         let thread = std::thread::Builder::new()
             .name(format!("lassoink-export-{batch_id}"))
             .spawn(move || {
+                let _read_only_lease = read_only_lease;
                 let bundle_result = match source {
                     PendingExportSource::Projection {
                         projection_id,
@@ -4615,6 +4931,9 @@ impl ProbeApp {
                             &cancelled,
                         )
                     }
+                    PendingExportSource::ReadOnlyVerified { .. } => Err(
+                        export::ExportRequestError::Export(export::ExportError::StaleSource),
+                    ),
                 };
                 let result = bundle_result.and_then(|bundle| {
                     export::publish_export_bundle(&target_path, &bundle, batch_id, &cancelled)
@@ -4735,6 +5054,12 @@ impl ProbeApp {
     }
 
     fn save_correction(&mut self) {
+        if self.read_only_project.is_some() {
+            self.correction_panel_status =
+                "Corrections cannot be saved in the verified read-only project view".to_owned();
+            self.request_redraw();
+            return;
+        }
         if self.pending_correction.is_some() {
             self.correction_panel_status = "A correction save is already pending.".to_owned();
             self.request_redraw();
@@ -4854,6 +5179,12 @@ impl ProbeApp {
     }
 
     fn reset_correction_draft(&mut self) {
+        if self.read_only_project.is_some() {
+            self.correction_panel_status =
+                "Corrections cannot be reset in the verified read-only project view".to_owned();
+            self.request_redraw();
+            return;
+        }
         if self.pending_correction.is_some() {
             self.correction_panel_status =
                 "Reset is unavailable while a save is pending.".to_owned();
@@ -4879,6 +5210,12 @@ impl ProbeApp {
     }
 
     fn cancel_correction_draft(&mut self) {
+        if self.read_only_project.is_some() {
+            self.correction_panel_status =
+                "Correction editing is disabled in the verified read-only project view".to_owned();
+            self.request_redraw();
+            return;
+        }
         if self.pending_correction.is_some() {
             self.correction_panel_status =
                 "Cancel is unavailable while a save is pending.".to_owned();
@@ -5399,19 +5736,35 @@ impl ProbeApp {
             self.correction_panel_status = "Clipboard is unavailable for this window.".to_owned();
             return;
         };
-        let text = self
-            .focused_selected_text()
-            .or_else(|| self.focused_text())
-            .map(str::to_owned)
-            .or_else(|| {
-                self.correction_session.as_ref().and_then(|session| {
-                    if session.is_cancelled() {
-                        Some(session.text().to_owned())
-                    } else {
-                        session.effective_text().map(str::to_owned)
-                    }
-                })
+        let readonly_correction_copy_is_current = self.correction_focus
+            != CorrectionPaneFocus::CorrectionEditor
+            || self.correction_session.as_ref().is_some_and(|session| {
+                !session.is_dirty()
+                    && !session.is_cancelled()
+                    && self.read_only_correction_matches_selection(session)
             });
+        let text = if self.read_only_project.is_some() && !readonly_correction_copy_is_current {
+            None
+        } else {
+            self.focused_selected_text()
+                .or_else(|| self.focused_text())
+                .map(str::to_owned)
+                .or_else(|| {
+                    self.correction_session.as_ref().and_then(|session| {
+                        if self.read_only_project.is_some() {
+                            if session.is_dirty() || session.is_cancelled() {
+                                None
+                            } else {
+                                session.effective_text().map(str::to_owned)
+                            }
+                        } else if session.is_cancelled() {
+                            Some(session.text().to_owned())
+                        } else {
+                            session.effective_text().map(str::to_owned)
+                        }
+                    })
+                })
+        };
         let Some(text) = text else {
             self.correction_panel_status = "There is no text to copy.".to_owned();
             self.request_redraw();
@@ -5430,15 +5783,7 @@ impl ProbeApp {
             self.request_redraw();
             return;
         };
-        let text = self.correction_session.as_ref().and_then(|session| {
-            if let Some(selected) = session.selected_text() {
-                Some(selected.to_owned())
-            } else if session.is_dirty() || session.is_cancelled() {
-                Some(session.text().to_owned())
-            } else {
-                session.effective_text().map(str::to_owned)
-            }
-        });
+        let text = self.read_only_correction_copy_payload();
         let Some(text) = text else {
             self.correction_panel_status = "There is no correction text to copy.".to_owned();
             self.request_redraw();
@@ -5449,6 +5794,35 @@ impl ProbeApp {
             Err(_) => "Clipboard copy failed; the draft remains local.".to_owned(),
         };
         self.request_redraw();
+    }
+
+    fn read_only_correction_matches_selection(&self, session: &CorrectionSession) -> bool {
+        let Ok(selected_strokes) = self.canvas_scene.selected_targets() else {
+            return false;
+        };
+        export::selected_strokes_match_binding(
+            &selected_strokes,
+            &session.projection().ink.selected_strokes,
+        )
+    }
+
+    fn read_only_correction_copy_payload(&self) -> Option<String> {
+        let session = self.correction_session.as_ref()?;
+        if self.read_only_project.is_some()
+            && (session.is_dirty()
+                || session.is_cancelled()
+                || !self.read_only_correction_matches_selection(session))
+        {
+            return None;
+        }
+        if let Some(selected) = session.selected_text() {
+            Some(selected.to_owned())
+        } else if self.read_only_project.is_none() && (session.is_dirty() || session.is_cancelled())
+        {
+            Some(session.text().to_owned())
+        } else {
+            session.effective_text().map(str::to_owned)
+        }
     }
 
     fn paste_focused_text(&mut self) {
@@ -5469,6 +5843,12 @@ impl ProbeApp {
     }
 
     fn submit_project_edit(&mut self, command: EditCommand, label: &str) {
+        if self.read_only_project.is_some() {
+            self.correction_panel_status =
+                format!("{label} is unavailable in the verified read-only project view");
+            self.request_redraw();
+            return;
+        }
         let Some(batch_id) = self.allocate_project_batch_id() else {
             self.mark_project_incomplete("project command identifier exhausted".to_owned());
             return;
@@ -5499,6 +5879,12 @@ impl ProbeApp {
     }
 
     fn submit_project_undo_redo(&mut self, redo: bool, label: &str) {
+        if self.read_only_project.is_some() {
+            self.correction_panel_status =
+                format!("{label} is unavailable in the verified read-only project view");
+            self.request_redraw();
+            return;
+        }
         let Some(batch_id) = self.allocate_project_batch_id() else {
             self.mark_project_incomplete("project command identifier exhausted".to_owned());
             return;
@@ -5561,6 +5947,12 @@ impl ProbeApp {
                     }
                 }
                 CanvasToolIntent::Edit(command) => {
+                    if self.read_only_project.is_some() {
+                        self.canvas_status =
+                            "Edits are unavailable in the verified read-only project view"
+                                .to_owned();
+                        continue;
+                    }
                     let label = match &command {
                         EditCommand::Tombstone { .. } => "Pen eraser",
                         EditCommand::Move { .. } => "Pen move",
@@ -5576,6 +5968,12 @@ impl ProbeApp {
     }
 
     fn queue_selected_move_from_view(&mut self, delta_client_x: f64, delta_client_y: f64) {
+        if self.read_only_project.is_some() {
+            self.canvas_status =
+                "Move is unavailable in the verified read-only project view".to_owned();
+            self.request_redraw();
+            return;
+        }
         let targets = match self.canvas_scene.selected_targets() {
             Ok(targets) => targets,
             Err(error) => {
@@ -5758,6 +6156,29 @@ impl ProbeApp {
             }
             _ => {}
         }
+        if let Some(window) = self.window.as_ref() {
+            window.request_redraw();
+        }
+    }
+
+    fn update_canvas_pan_drag(&mut self, cursor: (f64, f64)) {
+        let Some(last) = self.canvas_pan_drag_last else {
+            return;
+        };
+        if cursor != last {
+            self.interrupt_active_canvas_strokes(
+                StrokeInterruptionReason::CanvasViewTransformChanged,
+            );
+        }
+        if let Err(error) = self
+            .canvas_viewport
+            .pan_by(cursor.0 - last.0, cursor.1 - last.1)
+        {
+            self.canvas_status = format!("Pan failed: {error:?}");
+        } else if cursor != last {
+            self.note_convert_view_change();
+        }
+        self.canvas_pan_drag_last = Some(cursor);
         if let Some(window) = self.window.as_ref() {
             window.request_redraw();
         }
@@ -6260,7 +6681,7 @@ impl ProbeApp {
                         pending.batch_id == batch_id && pending.result_receiver.is_none()
                     });
                     if export_pending {
-                        self.start_export_worker(batch_id, *state);
+                        self.start_export_worker(batch_id, Arc::from(state));
                     } else {
                         self.handle_convert_snapshot(batch_id, *state);
                     }
@@ -7483,6 +7904,10 @@ impl ProbeApp {
         if !self.sync_modal_pointer_ownership() {
             return;
         }
+        if self.read_only_project.is_some() {
+            self.process_read_only_project_pointer_input();
+            return;
+        }
         self.drain_project_writer_acks();
         self.retry_pending_correction();
         if self.deferred_capture_batch.is_some() {
@@ -7866,6 +8291,139 @@ impl ProbeApp {
         }
     }
 
+    fn process_read_only_project_pointer_input(&mut self) {
+        let pending_len = self.probe_state.borrow().pending_records().len();
+        let new_range = self.pending_record_cursor.take_new_range(pending_len);
+        if new_range.is_empty() {
+            return;
+        }
+        let prior_message_sequence = self.last_project_message_sequence;
+        let client_origin = self.canvas_origin;
+        let client_size = self.client_size;
+        let direct_pane_layout = self.correction_pane_layout().ok();
+        let view_frame = self.current_stroke_view_frame().unwrap_or_default();
+        let mut tool_intents = Vec::new();
+        let mut pane_actions = Vec::new();
+        let mut last_message_sequence = prior_message_sequence;
+        {
+            let state = self.probe_state.borrow();
+            for index in new_range {
+                if state.pending_record_is_modal_owned(index) {
+                    continue;
+                }
+                let record = &state.pending_records()[index];
+                if let ProbeRecord::Lifecycle(lifecycle) = record
+                    && lifecycle.kind != LifecycleEventKind::DirectPointerCaptureChanged
+                    && lifecycle.pointer_id_raw.is_some_and(|pointer_id| {
+                        self.direct_ui_pointer_owners
+                            .has_modal_pointer_id(pointer_id)
+                    })
+                {
+                    continue;
+                }
+                match record {
+                    ProbeRecord::DirectPenHistory(batch)
+                        if batch.message_sequence > prior_message_sequence =>
+                    {
+                        let (ui_route, completed_action) = route_direct_batch_to_correction_ui(
+                            &mut self.direct_ui_pointer_owners,
+                            batch,
+                            client_origin,
+                            client_size,
+                            direct_pane_layout.as_ref(),
+                        );
+                        if ui_route == DirectUiPointerRoute::CapacityExceeded {
+                            self.canvas_status =
+                                "Read-only selection ownership limit reached; project bytes were not changed".to_owned();
+                            last_message_sequence = batch.message_sequence;
+                            continue;
+                        }
+                        if ui_route == DirectUiPointerRoute::ModalOwned {
+                            last_message_sequence = batch.message_sequence;
+                            continue;
+                        }
+                        if let Some(action) = completed_action {
+                            if pane_actions.len() >= MAX_DEFERRED_PANE_ACTIONS
+                                || pane_actions.try_reserve(1).is_err()
+                            {
+                                self.canvas_status =
+                                    "Read-only pane action capacity reached; project bytes were not changed".to_owned();
+                                last_message_sequence = batch.message_sequence;
+                                continue;
+                            }
+                            pane_actions.push(action);
+                        }
+                        if ui_route != DirectUiPointerRoute::Unowned
+                            && self.canvas_scene.tool() == CanvasTool::Select
+                        {
+                            match self
+                                .canvas_tool_gesture_tracker
+                                .direct_batch_to_tool_events(
+                                    CanvasTool::Select,
+                                    batch,
+                                    CanvasToolCaptureContext {
+                                        session_id: &self.active_session_id,
+                                        config_id: None,
+                                        view_frame,
+                                        scene: &self.canvas_scene,
+                                        viewport: self.canvas_viewport,
+                                    },
+                                ) {
+                                Ok((_, Some(intent)))
+                                    if matches!(
+                                        &intent,
+                                        CanvasToolIntent::SelectTarget(_)
+                                            | CanvasToolIntent::SelectRegion(_)
+                                    ) =>
+                                {
+                                    if tool_intents.try_reserve(1).is_ok() {
+                                        tool_intents.push(intent);
+                                    } else {
+                                        self.canvas_status =
+                                            "Read-only selection capacity reached; project bytes were not changed".to_owned();
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(_) => {
+                                    self.canvas_status =
+                                        "Read-only selection could not be updated; project bytes were not changed".to_owned();
+                                }
+                            }
+                        }
+                        last_message_sequence = batch.message_sequence;
+                    }
+                    ProbeRecord::Lifecycle(record)
+                        if record.source == CaptureSource::DirectWin32Lifecycle
+                            || record.kind == LifecycleEventKind::WindowFocusLost =>
+                    {
+                        self.direct_ui_pointer_owners
+                            .observe_lifecycle(record.kind, record.pointer_id_raw);
+                        self.canvas_tool_gesture_tracker
+                            .cancel_pointer_id(record.pointer_id_raw);
+                    }
+                    ProbeRecord::MessageIssue {
+                        message_sequence,
+                        message_kind: Some(PointerMessageKind::Up),
+                        pointer_id: Some(pointer_id),
+                        ..
+                    } if *message_sequence > prior_message_sequence
+                        && self
+                            .direct_ui_pointer_owners
+                            .release_modal_pointer_id(*pointer_id) =>
+                    {
+                        last_message_sequence = *message_sequence;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.last_project_message_sequence = last_message_sequence;
+        self.apply_canvas_tool_intents(tool_intents);
+        for action in pane_actions {
+            self.dispatch_pane_action(action);
+        }
+    }
+
     fn advance_async_close(&mut self, event_loop: &ActiveEventLoop) {
         if self.close_state == CloseState::Draining {
             if self.pending_convert.is_some()
@@ -7875,6 +8433,12 @@ impl ProbeApp {
                 || self.deferred_capture_batch.is_some()
                 || provider_protocol::provider_worker_threads_active()
             {
+                return;
+            }
+            if self.read_only_project.is_some() {
+                self.project_writer = None;
+                self.close_state = CloseState::Complete;
+                event_loop.exit();
                 return;
             }
             let app_arrival_elapsed_ns = self.app_clock_origin.elapsed().as_nanos();
@@ -8203,34 +8767,25 @@ impl ApplicationHandler for ProbeApp {
                 if let Some(origin) = self.window.as_ref().and_then(raw_client_screen_origin) {
                     self.canvas_origin = Some(origin);
                     self.canvas_dpi_scale_factor = dpi_scale_factor;
-                    self.canvas_scene
-                        .set_session_origin(&self.active_session_id, origin);
-                    for (key, value) in [
-                        ("canvas-origin-x-screen-px", origin.x_screen_px.to_string()),
-                        ("canvas-origin-y-screen-px", origin.y_screen_px.to_string()),
-                    ] {
-                        let metadata = JournalMetadata {
-                            scope: MetadataScope::Session,
-                            scope_id: self.active_session_id.clone(),
-                            source_api: None,
-                            device_id: None,
-                            key: key.to_owned(),
-                            value,
-                            provenance:
-                                "Winit client origin mapped to screen pixels at session start"
-                                    .to_owned(),
-                            app_arrival_elapsed_ns: self.app_clock_origin.elapsed().as_nanos(),
-                        };
-                        let result = self
-                            .project_writer
-                            .as_mut()
-                            .map(|writer| writer.try_metadata(metadata))
-                            .unwrap_or(Err(ProjectQueueError::WorkerStopped));
-                        if let Err(error) = result {
-                            self.mark_project_incomplete(format!(
-                                "could not queue canvas-origin metadata: {error:?}"
-                            ));
-                            break;
+                    if self.read_only_project.is_none() {
+                        self.canvas_scene
+                            .set_session_origin(&self.active_session_id, origin);
+                        for metadata in startup_canvas_origin_metadata(
+                            &self.active_session_id,
+                            origin,
+                            self.app_clock_origin.elapsed().as_nanos(),
+                        ) {
+                            let result = self
+                                .project_writer
+                                .as_mut()
+                                .map(|writer| writer.try_metadata(metadata))
+                                .unwrap_or(Err(ProjectQueueError::WorkerStopped));
+                            if let Err(error) = result {
+                                self.mark_project_incomplete(format!(
+                                    "could not queue canvas-origin metadata: {error:?}"
+                                ));
+                                break;
+                            }
                         }
                     }
                 }
@@ -8451,56 +9006,106 @@ impl ApplicationHandler for ProbeApp {
                     window.request_redraw();
                 }
             }
-            WindowEvent::RedrawRequested => match self.correction_pane_layout() {
-                Ok(side_pane) => {
-                    if let Some(window) = self.window.as_ref()
-                        && let Err(error) = paint_gdi_with_side_pane(
-                            window,
-                            &self.canvas_scene,
-                            self.canvas_viewport,
-                            &format!(
-                                "{} | source {} (no fallback) | zoom {:.0}% pan {:.0},{:.0} | Ctrl+Z/Y undo/redo | arrows move selected",
-                                self.canvas_status,
-                                match self.capture_mode {
-                                    CaptureMode::DirectWmPointer => "Direct WM_POINTER",
-                                    CaptureMode::Wintab =>
-                                        "explicit Wintab; canvas adapter unavailable",
-                                },
-                                self.canvas_viewport.zoom() * 100.0,
-                                self.canvas_viewport.pan().0,
-                                self.canvas_viewport.pan().1,
-                            ),
-                            &side_pane.lines,
-                        )
-                    {
-                        self.startup_error = Some(format!("canvas repaint failed: {error}"));
+            WindowEvent::RedrawRequested => {
+                let readonly_view = self.read_only_project.is_some();
+                let canvas_source_label = if readonly_view {
+                    "read-only UI pointer selection"
+                } else {
+                    match self.capture_mode {
+                        CaptureMode::DirectWmPointer => "Direct WM_POINTER",
+                        CaptureMode::Wintab => "explicit Wintab; canvas adapter unavailable",
+                    }
+                };
+                let canvas_interaction_help = if readonly_view {
+                    "read-only: selection and pan are available; editing and Convert are disabled"
+                } else {
+                    "Ctrl+Z/Y undo/redo | arrows move selected"
+                };
+                match self.correction_pane_layout() {
+                    Ok(side_pane) => {
+                        if let Some(window) = self.window.as_ref()
+                            && let Err(error) = paint_gdi_with_side_pane(
+                                window,
+                                &self.canvas_scene,
+                                self.canvas_viewport,
+                                &format!(
+                                    "{} | input {} | zoom {:.0}% pan {:.0},{:.0} | {}",
+                                    self.canvas_status,
+                                    canvas_source_label,
+                                    self.canvas_viewport.zoom() * 100.0,
+                                    self.canvas_viewport.pan().0,
+                                    self.canvas_viewport.pan().1,
+                                    canvas_interaction_help,
+                                ),
+                                &side_pane.lines,
+                            )
+                        {
+                            self.startup_error = Some(format!("canvas repaint failed: {error}"));
+                            self.record_lifecycle_issue(
+                                LifecycleEventKind::WindowInitializationFailed,
+                                format!("canvas repaint failed: {error}"),
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        let message = format!("correction pane text measurement failed: {error}");
+                        self.startup_error = Some(message.clone());
+                        self.correction_panel_status =
+                            "Pane measurement is unavailable; correction controls are paused."
+                                .to_owned();
                         self.record_lifecycle_issue(
                             LifecycleEventKind::WindowInitializationFailed,
-                            format!("canvas repaint failed: {error}"),
+                            message,
                         );
+                        if let Some(window) = self.window.as_ref() {
+                            let _ = paint_gdi_with_side_pane(
+                                window,
+                                &self.canvas_scene,
+                                self.canvas_viewport,
+                                &self.correction_panel_status,
+                                &[],
+                            );
+                        }
                     }
                 }
-                Err(error) => {
-                    let message = format!("correction pane text measurement failed: {error}");
-                    self.startup_error = Some(message.clone());
-                    self.correction_panel_status =
-                        "Pane measurement is unavailable; correction controls are paused."
-                            .to_owned();
-                    self.record_lifecycle_issue(
-                        LifecycleEventKind::WindowInitializationFailed,
-                        message,
-                    );
-                    if let Some(window) = self.window.as_ref() {
-                        let _ = paint_gdi_with_side_pane(
-                            window,
-                            &self.canvas_scene,
-                            self.canvas_viewport,
-                            &self.correction_panel_status,
-                            &[],
-                        );
-                    }
+                #[cfg(test)]
+                if self.read_only_project.is_some()
+                    && let Some(observed) = self.read_only_gui_observed.as_ref()
+                {
+                    let observation_code = self.read_only_project.as_ref().map_or(0, |project| {
+                        let reason_code = match project.reason {
+                            journal::ReadOnlyProjectReason::ReadOnlyLease => 50,
+                            journal::ReadOnlyProjectReason::StartupWriteFailure => 60,
+                            journal::ReadOnlyProjectReason::StorageCapacity(
+                                JournalStorageLimit::RecordCount,
+                            ) => 10,
+                            journal::ReadOnlyProjectReason::StorageCapacity(
+                                JournalStorageLimit::FileBytes,
+                            ) => 20,
+                            journal::ReadOnlyProjectReason::StorageCapacity(
+                                JournalStorageLimit::LineBytes,
+                            ) => 30,
+                            journal::ReadOnlyProjectReason::LegacyMigrationCapacity(
+                                JournalStorageLimit::RecordCount,
+                            ) => 40,
+                            journal::ReadOnlyProjectReason::LegacyMigrationCapacity(
+                                JournalStorageLimit::FileBytes,
+                            ) => 41,
+                            journal::ReadOnlyProjectReason::LegacyMigrationCapacity(
+                                JournalStorageLimit::LineBytes,
+                            ) => 42,
+                        };
+                        let disposition_code = match &project.snapshot_disposition {
+                            journal::SnapshotDisposition::Used => 1,
+                            journal::SnapshotDisposition::Missing => 2,
+                            journal::SnapshotDisposition::Rejected(_) => 3,
+                        };
+                        reason_code + disposition_code
+                    });
+                    observed.store(observation_code, Ordering::Release);
+                    event_loop.exit();
                 }
-            },
+            }
             WindowEvent::KeyboardInput { event, .. }
                 if self.controlled_stall.observe_operator_key(
                     &event.physical_key,
@@ -8539,24 +9144,8 @@ impl ApplicationHandler for ProbeApp {
                     ) {
                         self.focused_select_graphemes(anchor, caret);
                     }
-                } else if let Some(last) = self.canvas_pan_drag_last {
-                    if cursor != last {
-                        self.interrupt_active_canvas_strokes(
-                            StrokeInterruptionReason::CanvasViewTransformChanged,
-                        );
-                    }
-                    if let Err(error) = self
-                        .canvas_viewport
-                        .pan_by(cursor.0 - last.0, cursor.1 - last.1)
-                    {
-                        self.canvas_status = format!("Pan failed: {error:?}");
-                    } else if cursor != last {
-                        self.note_convert_view_change();
-                    }
-                    self.canvas_pan_drag_last = Some(cursor);
-                    if let Some(window) = self.window.as_ref() {
-                        window.request_redraw();
-                    }
+                } else if self.canvas_pan_drag_last.is_some() {
+                    self.update_canvas_pan_drag(cursor);
                 } else if self.canvas_move_drag_start.is_some() {
                     if let Some(window) = self.window.as_ref() {
                         window.request_redraw();
@@ -8760,11 +9349,6 @@ impl ApplicationHandler for ProbeApp {
 }
 
 fn run_window(options: RunOptions) -> Result<(), Box<dyn Error>> {
-    let local_convert_provider = options
-        .provider_config_path
-        .as_deref()
-        .map(|path| LocalConvertProviderV1::load(path, options.provider_selection_id.as_deref()))
-        .transpose()?;
     let provider_config_path_text = options
         .provider_config_path
         .as_deref()
@@ -8777,8 +9361,10 @@ fn run_window(options: RunOptions) -> Result<(), Box<dyn Error>> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let active_session_id = format!("session-{session_started_unix_ns}-{}", process::id());
-    let active_config_id = format!("config-{active_session_id}");
+    let requested_session_id = format!("session-{session_started_unix_ns}-{}", process::id());
+    let requested_config_id = format!("config-{requested_session_id}");
+    let mut active_session_id = requested_session_id.clone();
+    let mut active_config_id = requested_config_id.clone();
     let mut project_path = options.project_path.clone();
     let mut metadata = options.metadata;
     metadata.insert("session_id".to_owned(), active_session_id.clone());
@@ -8906,35 +9492,111 @@ fn run_window(options: RunOptions) -> Result<(), Box<dyn Error>> {
     );
     let process_cpu_start = process_cpu_snapshot(app_clock_origin);
 
-    let mut recovery_notes = Vec::new();
-    let mut project = if options.open_project {
-        let source = read_journal(&project_path)?;
-        if source.schema_version != journal::JOURNAL_SCHEMA_VERSION {
-            let source_path = project_path.clone();
-            let source_schema_version = source.schema_version;
-            project_path = schema_four_project_path(&source_path);
-            let migration = match source_schema_version {
-                1 => migrate_schema_one_to_four(&source_path, project_path.clone())?,
-                2 => migrate_schema_two_to_four(&source_path, project_path.clone())?,
-                3 => migrate_schema_three_to_four(&source_path, project_path.clone())?,
-                _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "project journal schema is unsupported",
-                    )
-                    .into());
-                }
-            };
-            if migration.source_truncated_final_record {
-                recovery_notes.push(legacy_migration_recovery_note(
+    let mut project_recovery_note = None;
+    let mut read_only_project = None;
+    let mut project = None;
+    if options.open_project {
+        let source_path = project_path.clone();
+        let candidate = JournalOpenCandidate::open(source_path.clone())?;
+        let source_schema_version = candidate.schema_version();
+        if !matches!(
+            source_schema_version,
+            journal::JOURNAL_SCHEMA_VERSION | 1 | 2 | 3
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "project journal schema is unsupported",
+            )
+            .into());
+        }
+        let source_was_torn = candidate.recovered_truncated_final_record();
+        let migration_destination = if source_schema_version == journal::JOURNAL_SCHEMA_VERSION {
+            source_path.clone()
+        } else {
+            schema_four_project_path(&source_path)
+        };
+        let recovery_note = if source_was_torn {
+            if source_schema_version == journal::JOURNAL_SCHEMA_VERSION {
+                Some(active_project_recovery_note(&source_path))
+            } else {
+                Some(legacy_migration_recovery_note(
                     &source_path,
-                    &project_path,
+                    &migration_destination,
                     source_schema_version,
-                ));
+                ))
+            }
+        } else {
+            None
+        };
+        metadata.insert("session_id".to_owned(), requested_session_id.clone());
+        metadata.insert(
+            "project_path".to_owned(),
+            migration_destination.display().to_string(),
+        );
+        metadata.insert(
+            "project_recovery_note".to_owned(),
+            recovery_note.clone().unwrap_or_else(|| "none".to_owned()),
+        );
+        let startup = StartupSessionBatch {
+            session_id: requested_session_id.clone(),
+            started_at_unix_ns: session_started_unix_ns,
+            config_id: Some(requested_config_id.clone()),
+            provenance: if source_schema_version == journal::JOURNAL_SCHEMA_VERSION {
+                "new process resumed an existing project; fresh Instant arrival epoch".to_owned()
+            } else {
+                "new process resumed a migrated project; fresh Instant arrival epoch".to_owned()
+            },
+            metadata: startup_metadata_rows(&metadata, &requested_session_id),
+            preflight_only_metadata: startup_canvas_origin_reservations(&requested_session_id),
+        };
+        let source_snapshot_path = default_snapshot_path(&source_path);
+        let opened = if source_schema_version == journal::JOURNAL_SCHEMA_VERSION {
+            candidate.start_current_schema(&source_snapshot_path, startup)?
+        } else {
+            candidate.migrate_legacy_and_startup(
+                migration_destination,
+                &source_snapshot_path,
+                startup,
+            )?
+        };
+        match opened {
+            ProjectStartupMode::Writable { path, writer } => {
+                project_path = path;
+                project_recovery_note = recovery_note;
+                project = Some(*writer);
+            }
+            ProjectStartupMode::ReadOnly(readonly) => {
+                project_path = readonly.path().to_path_buf();
+                active_session_id = readonly.state.current_session_id.clone();
+                active_config_id = readonly
+                    .state
+                    .session_epochs
+                    .iter()
+                    .rev()
+                    .find(|stored| stored.epoch.session_id == active_session_id)
+                    .and_then(|stored| stored.epoch.config_id.clone())
+                    .or_else(|| readonly.header.config_id.clone())
+                    .unwrap_or_default();
+                metadata.insert("session_id".to_owned(), active_session_id.clone());
+                metadata.insert(
+                    "schema_version".to_owned(),
+                    readonly.schema_version.to_string(),
+                );
+                metadata.insert(
+                    "project_path".to_owned(),
+                    project_path.display().to_string(),
+                );
+                project_recovery_note = None;
+                read_only_project = Some(readonly);
             }
         }
-        JournalWriter::open_append(project_path.clone())?
     } else {
+        metadata.insert("session_id".to_owned(), requested_session_id.clone());
+        metadata.insert(
+            "project_path".to_owned(),
+            project_path.display().to_string(),
+        );
+        metadata.insert("project_recovery_note".to_owned(), "none".to_owned());
         let project_id = format!("project-{session_started_unix_ns}-{}", process::id());
         let initial_session_id = format!("project-initial-{project_id}");
         let header = JournalHeader {
@@ -8944,98 +9606,128 @@ fn run_window(options: RunOptions) -> Result<(), Box<dyn Error>> {
             device_model_declared: metadata.get("device_model_declared").cloned(),
             tilt_supported_declared: Some(false),
         };
-        JournalWriter::create(project_path.clone(), header)?
-    };
-    if project.recovered_truncated_final_record() {
-        recovery_notes.push(active_project_recovery_note(&project_path));
-    }
-    let project_recovery_note = (!recovery_notes.is_empty()).then(|| recovery_notes.join("; "));
-    metadata.insert(
-        "project_path".to_owned(),
-        project_path.display().to_string(),
-    );
-    metadata.insert(
-        "project_recovery_note".to_owned(),
-        project_recovery_note
-            .clone()
-            .unwrap_or_else(|| "none".to_owned()),
-    );
-    project.begin_session_epoch(
-        active_session_id.clone(),
-        session_started_unix_ns,
-        Some(active_config_id.clone()),
-        if options.open_project {
-            "new process resumed an existing project; fresh Instant arrival epoch".to_owned()
-        } else {
-            "new process created a project; fresh Instant arrival epoch".to_owned()
-        },
-    )?;
-    for (key, value) in &metadata {
-        project.append_metadata(JournalMetadata {
-            scope: MetadataScope::Session,
-            scope_id: active_session_id.clone(),
-            source_api: None,
-            device_id: None,
-            key: key.clone(),
-            value: value.clone(),
-            provenance: if key == "project_recovery_note" {
-                "project parser/append recovery observation".to_owned()
-            } else {
-                "owner declaration or runtime build fact".to_owned()
+        let writer = JournalWriter::create_with_startup(
+            project_path.clone(),
+            header,
+            StartupSessionBatch {
+                session_id: requested_session_id.clone(),
+                started_at_unix_ns: session_started_unix_ns,
+                config_id: Some(requested_config_id.clone()),
+                provenance: "new process created a project; fresh Instant arrival epoch".to_owned(),
+                metadata: startup_metadata_rows(&metadata, &requested_session_id),
+                preflight_only_metadata: startup_canvas_origin_reservations(&requested_session_id),
             },
-            app_arrival_elapsed_ns: 0,
-        })?;
+        )?;
+        project = Some(writer);
     }
-    let initial_correction_session = project
-        .replay_state()
+
+    let local_convert_provider = if read_only_project.is_some() {
+        None
+    } else {
+        options
+            .provider_config_path
+            .as_deref()
+            .map(|path| {
+                LocalConvertProviderV1::load(path, options.provider_selection_id.as_deref())
+            })
+            .transpose()?
+    };
+    let startup_state = project
+        .as_ref()
+        .map(JournalWriter::replay_state)
+        .or_else(|| {
+            read_only_project
+                .as_ref()
+                .map(|readonly| readonly.state.as_ref())
+        })
+        .ok_or_else(|| io::Error::other("project startup did not produce a replay state"))?;
+    let project_header = project
+        .as_ref()
+        .map(JournalWriter::header)
+        .or_else(|| read_only_project.as_ref().map(|readonly| &readonly.header))
+        .ok_or_else(|| io::Error::other("project startup did not produce a journal header"))?;
+    let project_journal_id = project_header.journal_id.clone();
+    let canvas_scene = {
+        let mut scene =
+            CanvasScene::from_journal(startup_state, canvas::PROVISIONAL_DIRECT_SOURCE_API)
+                .map_err(|error| {
+                    io::Error::other(format!("could not build project canvas: {error:?}"))
+                })?;
+        if read_only_project.is_some() {
+            scene.set_tool(CanvasTool::Select);
+        }
+        scene
+    };
+    let initial_correction_session = startup_state
         .recognition_projections
         .last()
-        .map(|stored| {
-            CorrectionSession::open(project.replay_state(), &stored.projection.projection_id)
-        })
+        .map(|stored| CorrectionSession::open(startup_state, &stored.projection.projection_id))
         .transpose()
         .map_err(|_| io::Error::other("could not open the latest stored correction projection"))?;
-    let initial_correction_status = if initial_correction_session.is_some() {
+    let initial_correction_status = if let Some(readonly) = read_only_project.as_ref() {
+        read_only_project_status(readonly)
+    } else if initial_correction_session.is_some() {
         "Stored projection opened; no correction draft is pending.".to_owned()
     } else {
         String::new()
     };
-    let incomplete_stroke_count = project.replay_state().incomplete_stroke_count();
-    let historical_interrupted_strokes_at_start = project.replay_state().stroke_interruptions.len();
-    let session_path = options.session_path.clone();
+    let incomplete_stroke_count = startup_state.incomplete_stroke_count();
+    let historical_interrupted_strokes_at_start = startup_state.stroke_interruptions.len();
+    let session_path = if read_only_project.is_some() {
+        None
+    } else {
+        options.session_path.clone()
+    };
     let (session_writer, session_writer_failed, diagnostics_status, diagnostics_stage) =
-        match session_path.as_ref() {
-            Some(path) => match SessionWriter::create(path.clone(), &metadata) {
-                Ok(writer) => (Some(writer), false, None, None),
-                Err(error) => (
+        if read_only_project.is_some() {
+            (None, true, None, None)
+        } else {
+            match session_path.as_ref() {
+                Some(path) => match SessionWriter::create(path.clone(), &metadata) {
+                    Ok(writer) => (Some(writer), false, None, None),
+                    Err(error) => (
+                        None,
+                        true,
+                        Some(format!(
+                            "diagnostic TSV creation failed at {:?}; canonical project capture continues",
+                            error.stage
+                        )),
+                        Some(error.stage),
+                    ),
+                },
+                None => (
                     None,
                     true,
-                    Some(format!(
-                        "diagnostic TSV creation failed at {:?}; canonical project capture continues",
-                        error.stage
-                    )),
-                    Some(error.stage),
+                    Some(
+                        "Windows LocalAppData was unavailable for diagnostic TSV; canonical project capture continues"
+                            .to_owned(),
+                    ),
+                    Some(SessionOutputStage::CreateDirectory),
                 ),
-            },
-            None => (
-                None,
-                true,
-                Some(
-                    "Windows LocalAppData was unavailable for diagnostic TSV; canonical project capture continues"
-                        .to_owned(),
-                ),
-                Some(SessionOutputStage::CreateDirectory),
-            ),
+            }
         };
-    let project_journal_id = project.header().journal_id.clone();
-    let canvas_scene = CanvasScene::from_journal(
-        project.replay_state(),
-        canvas::PROVISIONAL_DIRECT_SOURCE_API,
-    )
-    .map_err(|error| io::Error::other(format!("could not build project canvas: {error:?}")))?;
-    let project_writer = ProjectWriterHandle::spawn(project)?;
+    let project_writer = project.take().map(ProjectWriterHandle::spawn).transpose()?;
+    let project_is_read_only = read_only_project.is_some();
+    let readonly_status_text = read_only_project.as_ref().map(read_only_project_status);
+    let ui_capture_mode = if project_is_read_only {
+        CaptureMode::DirectWmPointer
+    } else {
+        capture_mode
+    };
+    let controlled_stall_ms = if project_is_read_only {
+        None
+    } else {
+        options.controlled_stall_ms
+    };
+    let initial_canvas_status = if let Some(readonly_status) = readonly_status_text.as_deref() {
+        format!(
+            "{readonly_status} | {incomplete_stroke_count} unfinished/in-progress stroke(s) remain raw; no pen-up or commit was synthesized"
+        )
+    } else {
+        startup_canvas_status(project_recovery_note.as_deref(), incomplete_stroke_count)
+    };
     let probe_state = Rc::new(RefCell::new(ProbeState::default()));
-    probe_state.borrow_mut().set_capture_mode(capture_mode);
+    probe_state.borrow_mut().set_capture_mode(ui_capture_mode);
     if let Some(stage) = diagnostics_stage {
         probe_state
             .borrow_mut()
@@ -9049,15 +9741,20 @@ fn run_window(options: RunOptions) -> Result<(), Box<dyn Error>> {
     }
     let wintab_capture = {
         let mut state = probe_state.borrow_mut();
-        WintabCapture::new(capture_mode, app_clock_origin, &mut state)
+        WintabCapture::new(ui_capture_mode, app_clock_origin, &mut state)
     };
     let wintab = Rc::new(RefCell::new(wintab_capture));
     let wintab_control_pending = Arc::new(AtomicBool::new(false));
     let mut builder = EventLoop::builder();
+    #[cfg(test)]
+    {
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+        builder.with_any_thread(true);
+    }
     win32_pointer::install_message_hook(
         &mut builder,
         Rc::clone(&probe_state),
-        capture_mode,
+        ui_capture_mode,
         Rc::clone(&wintab),
         app_clock_origin,
         Arc::clone(&wintab_control_pending),
@@ -9070,7 +9767,7 @@ fn run_window(options: RunOptions) -> Result<(), Box<dyn Error>> {
         last_title: None,
         last_title_update: None,
         startup_error: None,
-        capture_mode,
+        capture_mode: ui_capture_mode,
         app_clock_origin,
         probe_state: Rc::clone(&probe_state),
         wintab: Rc::clone(&wintab),
@@ -9080,7 +9777,8 @@ fn run_window(options: RunOptions) -> Result<(), Box<dyn Error>> {
         session_path,
         session_writer_failed,
         diagnostics_status,
-        project_writer: Some(project_writer),
+        project_writer,
+        read_only_project,
         project_path: project_path.clone(),
         project_journal_id,
         local_convert_provider,
@@ -9096,6 +9794,8 @@ fn run_window(options: RunOptions) -> Result<(), Box<dyn Error>> {
         project_capacity_close_choice_override: None,
         #[cfg(test)]
         project_window_launch_override: None,
+        #[cfg(test)]
+        read_only_gui_observed: options.read_only_gui_observed,
         correction_session: initial_correction_session,
         pending_correction: None,
         pending_export: None,
@@ -9131,7 +9831,7 @@ fn run_window(options: RunOptions) -> Result<(), Box<dyn Error>> {
         project_incomplete_reason: None,
         project_recovery_note: project_recovery_note.clone(),
         historical_interrupted_strokes_at_start,
-        controlled_stall: ControlledStallTrigger::new(options.controlled_stall_ms),
+        controlled_stall: ControlledStallTrigger::new(controlled_stall_ms),
         canvas_scene,
         canvas_viewport: CanvasViewport::default(),
         canvas_origin: None,
@@ -9141,10 +9841,7 @@ fn run_window(options: RunOptions) -> Result<(), Box<dyn Error>> {
         canvas_selection_drag_start: None,
         canvas_move_drag_start: None,
         canvas_pan_drag_last: None,
-        canvas_status: startup_canvas_status(
-            project_recovery_note.as_deref(),
-            incomplete_stroke_count,
-        ),
+        canvas_status: initial_canvas_status,
         close_state: CloseState::Open,
         close_after_correction_ack: false,
         project_finish_result: None,
@@ -9162,11 +9859,11 @@ fn run_window(options: RunOptions) -> Result<(), Box<dyn Error>> {
         app.record_lifecycle_issue(LifecycleEventKind::EventLoopFailed, message.clone());
         app.startup_error.get_or_insert(message);
     }
-    if capture_mode == CaptureMode::Wintab {
+    if ui_capture_mode == CaptureMode::Wintab {
         app.drain_wintab_control_notifications();
     }
     wintab.borrow_mut().close(&mut probe_state.borrow_mut());
-    if capture_mode == CaptureMode::Wintab {
+    if ui_capture_mode == CaptureMode::Wintab {
         app.drain_wintab_control_notifications();
         if let Some(observer) = app.wintab_control_observer.as_mut() {
             let hwnd = observer.hwnd_raw();
@@ -9190,17 +9887,21 @@ fn run_window(options: RunOptions) -> Result<(), Box<dyn Error>> {
     if let Err(error) = app.finish_project_writer() {
         app.startup_error = Some(format!("project journal remains partial: {error}"));
     } else {
-        println!("Local project journal: {}", app.project_path.display());
-        if let Some(reason) = app.project_incomplete_reason.as_deref() {
-            println!("Project finalization status: INCOMPLETE — {reason}");
-        } else if app.historical_interrupted_strokes_at_start > 0 {
-            println!(
-                "Project finalization status: clean close with no active stroke; {} previously interrupted stroke(s) remain as raw history and are not rendered complete",
-                app.historical_interrupted_strokes_at_start
-            );
-        }
-        if let Some(note) = app.project_recovery_note.as_deref() {
-            println!("Project recovery note: {note}");
+        if app.read_only_project.is_some() {
+            println!("Read-only project view: {}", app.project_path.display());
+        } else {
+            println!("Local project journal: {}", app.project_path.display());
+            if let Some(reason) = app.project_incomplete_reason.as_deref() {
+                println!("Project finalization status: INCOMPLETE — {reason}");
+            } else if app.historical_interrupted_strokes_at_start > 0 {
+                println!(
+                    "Project finalization status: clean close with no active stroke; {} previously interrupted stroke(s) remain as raw history and are not rendered complete",
+                    app.historical_interrupted_strokes_at_start
+                );
+            }
+            if let Some(note) = app.project_recovery_note.as_deref() {
+                println!("Project recovery note: {note}");
+            }
         }
     }
     let mut finalized_path = None;
@@ -9255,7 +9956,7 @@ fn run_window(options: RunOptions) -> Result<(), Box<dyn Error>> {
     }
 
     run_result?;
-    if capture_mode == CaptureMode::Wintab {
+    if ui_capture_mode == CaptureMode::Wintab {
         let session = wintab.borrow();
         println!(
             "Wintab session ended: {:?}; latest issue {:?}",
@@ -9527,6 +10228,8 @@ fn parse_run_options(arguments: &[String]) -> Result<RunOptions, io::Error> {
         controlled_stall_ms,
         provider_config_path,
         provider_selection_id,
+        #[cfg(test)]
+        read_only_gui_observed: None,
     })
 }
 
@@ -9757,6 +10460,105 @@ fn active_project_recovery_note(project_path: &Path) -> String {
         "active schema-4 project {} ended in a torn final record; only the validated prefix was retained and the torn tail was truncated before append",
         project_path.display()
     )
+}
+
+fn startup_metadata_rows(
+    metadata: &BTreeMap<String, String>,
+    session_id: &str,
+) -> Vec<JournalMetadata> {
+    metadata
+        .iter()
+        .map(|(key, value)| JournalMetadata {
+            scope: MetadataScope::Session,
+            scope_id: session_id.to_owned(),
+            source_api: None,
+            device_id: None,
+            key: key.clone(),
+            value: value.clone(),
+            provenance: if key == "project_recovery_note" {
+                "project parser/append recovery observation".to_owned()
+            } else {
+                "owner declaration or runtime build fact".to_owned()
+            },
+            app_arrival_elapsed_ns: 0,
+        })
+        .collect()
+}
+
+fn startup_canvas_origin_metadata(
+    session_id: &str,
+    origin: CanvasOrigin,
+    app_arrival_elapsed_ns: u128,
+) -> [JournalMetadata; 2] {
+    [
+        JournalMetadata {
+            scope: MetadataScope::Session,
+            scope_id: session_id.to_owned(),
+            source_api: None,
+            device_id: None,
+            key: "canvas-origin-x-screen-px".to_owned(),
+            value: origin.x_screen_px.to_string(),
+            provenance: "Winit client origin mapped to screen pixels at session start".to_owned(),
+            app_arrival_elapsed_ns,
+        },
+        JournalMetadata {
+            scope: MetadataScope::Session,
+            scope_id: session_id.to_owned(),
+            source_api: None,
+            device_id: None,
+            key: "canvas-origin-y-screen-px".to_owned(),
+            value: origin.y_screen_px.to_string(),
+            provenance: "Winit client origin mapped to screen pixels at session start".to_owned(),
+            app_arrival_elapsed_ns,
+        },
+    ]
+}
+
+fn startup_canvas_origin_reservations(session_id: &str) -> Vec<JournalMetadata> {
+    Vec::from(startup_canvas_origin_metadata(
+        session_id,
+        CanvasOrigin {
+            x_screen_px: i64::MIN,
+            y_screen_px: i64::MIN,
+        },
+        u128::MAX,
+    ))
+}
+
+fn read_only_project_status(project: &journal::ReadOnlyProject) -> String {
+    let reason = match project.reason {
+        journal::ReadOnlyProjectReason::ReadOnlyLease => {
+            "opened under a stable read-only project lease; no new session or capture was written"
+                .to_owned()
+        }
+        journal::ReadOnlyProjectReason::StorageCapacity(limit) => format!(
+            "startup metadata would exceed the {limit:?} journal capacity; no startup rows were written"
+        ),
+        journal::ReadOnlyProjectReason::LegacyMigrationCapacity(limit) => format!(
+            "legacy migration and startup metadata would exceed the {limit:?} journal capacity; the selected source was not changed"
+        ),
+        journal::ReadOnlyProjectReason::StartupWriteFailure => {
+            "startup file operations failed after preflight; the parser-verified prefix remains read-only, and startup metadata or tail recovery may be incomplete".to_owned()
+        }
+    };
+    let recovery = if project.recovery.truncated_final_record {
+        " A torn final row remains untouched; only its validated prefix is shown."
+    } else {
+        ""
+    };
+    let snapshot = match &project.snapshot_disposition {
+        journal::SnapshotDisposition::Used => format!(
+            " Snapshot plus {} tail record(s) matched full replay.",
+            project.snapshot_tail_records
+        ),
+        journal::SnapshotDisposition::Missing => {
+            " No snapshot was present; canonical replay was used.".to_owned()
+        }
+        journal::SnapshotDisposition::Rejected(_) => {
+            " The snapshot was rejected; canonical replay was used.".to_owned()
+        }
+    };
+    format!("READ ONLY: {reason}.{recovery}{snapshot}")
 }
 
 fn project_recovery_status(note: &str) -> String {
@@ -11255,6 +12057,7 @@ mod convert_controller_tests {
                 projection_id: "export-projection".to_owned(),
                 ink_binding: binding.clone(),
             },
+            read_only_lease: None,
             selected_strokes: vec![stroke.clone()],
             project_generation: 7,
             view_generation: 11,
@@ -11323,6 +12126,7 @@ mod convert_controller_tests {
             source: PendingExportSource::InkOnly {
                 prior_projection: None,
             },
+            read_only_lease: None,
             selected_strokes: vec![stroke.clone()],
             project_generation: 7,
             view_generation: 11,
@@ -11358,6 +12162,7 @@ mod convert_controller_tests {
                     ink_binding: binding.clone(),
                 }),
             },
+            read_only_lease: None,
             selected_strokes: vec![changed_stroke.clone()],
             project_generation: 7,
             view_generation: 11,
@@ -11497,6 +12302,7 @@ mod convert_controller_tests {
             session_writer_failed: false,
             diagnostics_status: None,
             project_writer: Some(project_writer),
+            read_only_project: None,
             project_path: path.clone(),
             project_journal_id: journal_id.to_owned(),
             local_convert_provider: None,
@@ -11512,6 +12318,7 @@ mod convert_controller_tests {
             project_capacity_close_choice_override: None,
             #[cfg(test)]
             project_window_launch_override: None,
+            read_only_gui_observed: None,
             correction_session: None,
             pending_correction: None,
             pending_export: None,
@@ -11742,12 +12549,13 @@ mod f4_convert_mock_pipeline_tests {
             LocalConvertProviderV1, prepare_conversion,
         },
         journal::{
-            JournalEvent, JournalHeader, JournalReadResult, JournalStorageLimit,
-            MAX_JOURNAL_TEXT_BYTES, MAX_RAW_PAYLOAD_BYTES, NativeTimestamp, PhysicalSample,
-            ProjectionInkBindingV1, ProjectionInputModalityV1, ProjectionProviderProvenanceV1,
-            ProjectionStrokeViewV1, RawPosition, RawPressure, RecognitionCandidateV1,
-            RecognitionProjectionV1, RegionCorrectionV1, SnapshotDisposition, SnapshotReplayResult,
-            StoredRegionCorrection, StrokeRef, default_snapshot_path, load_with_snapshot,
+            JournalEvent, JournalHeader, JournalReadResult, JournalRecord, JournalStorageLimit,
+            MAX_JOURNAL_TEXT_BYTES, MAX_RAW_PAYLOAD_BYTES, MetadataScope, NativeTimestamp,
+            PhysicalSample, ProjectionInkBindingV1, ProjectionInputModalityV1,
+            ProjectionProviderProvenanceV1, ProjectionStrokeViewV1, RawPosition, RawPressure,
+            RecognitionCandidateV1, RecognitionProjectionV1, RegionCorrectionV1,
+            SnapshotDisposition, SnapshotReplayResult, StoredRegionCorrection, StrokeRef,
+            default_snapshot_path, encode_record_for_capacity_proof, load_with_snapshot,
         },
         project_runtime::{ProjectWriterAck, ProjectWriterHandle},
         provider_protocol::{
@@ -12186,6 +12994,7 @@ mod f4_convert_mock_pipeline_tests {
             session_writer_failed: false,
             diagnostics_status: None,
             project_writer: Some(writer),
+            read_only_project: None,
             project_path,
             project_journal_id,
             local_convert_provider: provider,
@@ -12201,6 +13010,7 @@ mod f4_convert_mock_pipeline_tests {
             project_capacity_close_choice_override: None,
             #[cfg(test)]
             project_window_launch_override: None,
+            read_only_gui_observed: None,
             correction_session: None,
             pending_correction: None,
             pending_export: None,
@@ -13164,6 +13974,169 @@ mod f4_convert_mock_pipeline_tests {
             std::env::temp_dir().join(format!("lassoink-{name}-{}-{nonce}", std::process::id()));
         fs::create_dir(&directory).expect("create unique line-cap test directory");
         (directory.clone(), SenocrExportTempDirectory(directory))
+    }
+
+    fn append_synthetic_cap_metadata_rows(
+        path: &std::path::Path,
+        session_id: &str,
+        first_sequence: u64,
+        end_sequence_exclusive: u64,
+    ) {
+        let mut encoded = Vec::new();
+        for sequence in first_sequence..end_sequence_exclusive {
+            let record = JournalRecord {
+                sequence,
+                app_epoch_id: session_id.to_owned(),
+                event: JournalEvent::Metadata(JournalMetadata {
+                    scope: MetadataScope::Session,
+                    scope_id: session_id.to_owned(),
+                    source_api: None,
+                    device_id: None,
+                    key: format!("cap-fixture-{sequence}"),
+                    value: "synthetic-full-record-cap".to_owned(),
+                    provenance: "fixed test-only capacity fixture".to_owned(),
+                    app_arrival_elapsed_ns: u128::from(sequence),
+                }),
+            };
+            encoded.extend_from_slice(
+                &encode_record_for_capacity_proof(&record)
+                    .expect("synthetic metadata row must encode within line cap"),
+            );
+        }
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .expect("synthetic journal must reopen for fixed metadata rows");
+        file.write_all(&encoded)
+            .expect("append fixed synthetic metadata rows");
+        file.sync_all().expect("sync fixed synthetic metadata rows");
+    }
+
+    fn seed_full_record_cap_project(
+        path: &std::path::Path,
+        journal_id: &str,
+        session_id: &str,
+    ) -> (StrokeRef, PathBuf) {
+        let mut writer = JournalWriter::create(
+            path.to_path_buf(),
+            JournalHeader {
+                journal_id: journal_id.to_owned(),
+                session_id: session_id.to_owned(),
+                config_id: Some("full-cap-synthetic-config".to_owned()),
+                device_model_declared: None,
+                tilt_supported_declared: Some(false),
+            },
+        )
+        .expect("full-cap project fixture must be new");
+        let committed_target = direct_target(journal_id, session_id, "visible-cap-fixture");
+        writer
+            .start_stroke(committed_target.clone(), StrokeViewFrame::default(), 10)
+            .unwrap();
+        let mut committed_sample = direct_sample(&committed_target, 1, 20);
+        committed_sample.app_arrival_elapsed_ns = 11;
+        writer.append_sample(committed_sample).unwrap();
+        writer.commit_stroke(committed_target, 12).unwrap();
+
+        let unfinished_target = direct_target(journal_id, session_id, "unfinished-cap-fixture");
+        writer
+            .start_stroke(unfinished_target.clone(), StrokeViewFrame::default(), 13)
+            .unwrap();
+        let mut unfinished_sample = direct_sample(&unfinished_target, 1, 30);
+        unfinished_sample.app_arrival_elapsed_ns = 14;
+        writer.append_sample(unfinished_sample).unwrap();
+        assert_eq!(writer.replay_state().last_sequence, 5);
+        writer.flush().unwrap();
+        drop(writer);
+
+        append_synthetic_cap_metadata_rows(
+            path,
+            session_id,
+            6,
+            journal::MAX_JOURNAL_RECORDS as u64,
+        );
+        let snapshot_path = default_snapshot_path(path);
+        let mut snapshot_writer = JournalWriter::open_append(path.to_path_buf())
+            .expect("near-cap prefix must reopen for a snapshot");
+        assert_eq!(
+            snapshot_writer.replay_state().last_sequence,
+            journal::MAX_JOURNAL_RECORDS as u64 - 1
+        );
+        snapshot_writer
+            .write_snapshot(&snapshot_path)
+            .expect("record-cap fixture snapshot must be valid");
+        drop(snapshot_writer);
+
+        append_synthetic_cap_metadata_rows(
+            path,
+            session_id,
+            journal::MAX_JOURNAL_RECORDS as u64,
+            journal::MAX_JOURNAL_RECORDS as u64 + 1,
+        );
+        let full = read_journal(path).expect("synthetic record-cap project must be valid");
+        assert_eq!(full.records.len(), journal::MAX_JOURNAL_RECORDS);
+        assert!(full.state.active_strokes.contains_key(&unfinished_target));
+        assert_eq!(full.state.physical_samples.len(), 2);
+        (unfinished_target, snapshot_path)
+    }
+
+    #[test]
+    #[ignore = "requires the guarded hosted Windows Winit/GDI job"]
+    fn full_record_cap_open_project_renders_read_only_without_changing_source() {
+        require_native_ui_test_opt_in();
+        let (directory, _cleanup) = line_cap_test_directory("full-cap-readonly-open");
+        let project_path = directory.join("full-cap-project.inkj");
+        let journal_id = "full-cap-readonly-project";
+        let session_id = "full-cap-readonly-session";
+        let (unfinished_target, snapshot_path) =
+            seed_full_record_cap_project(&project_path, journal_id, session_id);
+        let journal_hash_before = capacity_file_sha256(&project_path);
+        let snapshot_hash_before = capacity_file_sha256(&snapshot_path);
+        let expected = read_journal(&project_path)
+            .expect("full-cap journal must be readable before the GUI open")
+            .state;
+        assert_eq!(expected.last_sequence, journal::MAX_JOURNAL_RECORDS as u64);
+        assert!(expected.active_strokes.contains_key(&unfinished_target));
+
+        let observed = Arc::new(AtomicU8::new(0));
+        let mut options = parse_run_options(&[
+            "--session-dir".to_owned(),
+            directory.to_string_lossy().into_owned(),
+            "--open-project".to_owned(),
+            project_path.to_string_lossy().into_owned(),
+        ])
+        .expect("actual --open-project options must parse");
+        options.read_only_gui_observed = Some(Arc::clone(&observed));
+
+        run_window(options).expect("full-cap --open-project must display the read-only canvas");
+        assert_eq!(
+            observed.load(Ordering::Acquire),
+            11,
+            "the Winit redraw must observe a record-cap read-only mode with a Used snapshot"
+        );
+        assert_eq!(capacity_file_sha256(&project_path), journal_hash_before);
+        assert_eq!(capacity_file_sha256(&snapshot_path), snapshot_hash_before);
+        assert!(
+            fs::read_dir(&directory)
+                .unwrap()
+                .filter_map(Result::ok)
+                .all(|entry| entry
+                    .path()
+                    .extension()
+                    .is_none_or(|extension| extension != "tsv"))
+        );
+        let after = read_journal(&project_path)
+            .expect("read-only GUI close must leave the full-cap source valid");
+        assert_eq!(after.state, expected);
+        assert_eq!(after.records.len(), journal::MAX_JOURNAL_RECORDS);
+        assert!(after.state.active_strokes.contains_key(&unfinished_target));
+        assert!(after.state.stroke_interruptions.is_empty());
+        assert!(
+            !after
+                .state
+                .metadata_history
+                .iter()
+                .any(|entry| entry.metadata.key == "project-finalization")
+        );
     }
 
     #[test]
@@ -14611,6 +15584,434 @@ mod f4_convert_mock_pipeline_tests {
     }
 
     #[test]
+    fn readonly_verified_view_allows_selection_copy_and_frozen_exports_without_writes() {
+        let test_directory = std::env::temp_dir().join(format!(
+            "lassoink-readonly-export-{}-{}",
+            process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir(&test_directory).unwrap();
+        let _test_directory_guard = SenocrExportTempDirectory(test_directory.clone());
+        let project_path = test_directory.join("readonly-projection-project.inkj");
+        let snapshot_path = default_snapshot_path(&project_path);
+        let journal_id = "readonly-projection-project";
+        let session_id = PANE_SCROLL_SESSION_ID;
+        let target_a = direct_target(journal_id, session_id, "pane-scroll-correction-source");
+        let target_b = direct_target(journal_id, session_id, "readonly-other-ink");
+        let (session_fixture, _, saved_text, _) = scroll_state_correction_session(journal_id);
+        let projection_id = session_fixture.projection().projection_id.clone();
+        let mut projection = session_fixture.projection().clone();
+        let private_provider_id = r"C:\private\provider-id".to_owned();
+        let private_provider_version = r"C:\private\provider-version".to_owned();
+        let private_model_version = r"C:\private\model-version".to_owned();
+        let private_resource_version = r"C:\private\resource-version".to_owned();
+        let private_configuration_id = r"C:\private\provider-configuration".to_owned();
+        let private_configuration_fingerprint =
+            projection.provider.configuration_fingerprint.clone();
+        projection.provider.provider_id = private_provider_id.clone();
+        projection.provider.provider_version = private_provider_version.clone();
+        projection.provider.model_version = Some(private_model_version.clone());
+        projection.provider.resource_version = Some(private_resource_version.clone());
+        projection.provider.configuration_id = private_configuration_id.clone();
+        let mut journal_writer = JournalWriter::create(
+            project_path.clone(),
+            JournalHeader {
+                journal_id: journal_id.to_owned(),
+                session_id: session_id.to_owned(),
+                config_id: Some("f4-synthetic-config".to_owned()),
+                device_model_declared: None,
+                tilt_supported_declared: Some(false),
+            },
+        )
+        .unwrap();
+        journal_writer
+            .start_stroke(target_a.clone(), StrokeViewFrame::default(), 1)
+            .unwrap();
+        journal_writer
+            .append_sample(direct_sample(&target_a, 1, 120))
+            .unwrap();
+        journal_writer.commit_stroke(target_a.clone(), 3).unwrap();
+        journal_writer
+            .start_stroke(target_b.clone(), StrokeViewFrame::default(), 4)
+            .unwrap();
+        let mut target_b_sample = direct_sample(&target_b, 1, 300);
+        target_b_sample.app_arrival_elapsed_ns = 5;
+        journal_writer.append_sample(target_b_sample).unwrap();
+        journal_writer.commit_stroke(target_b.clone(), 6).unwrap();
+        projection.ink.logical_revision = journal_writer.replay_state().logical_revision;
+        projection.ink.last_sequence = journal_writer.replay_state().last_sequence;
+        journal_writer
+            .append_recognition_projection_record(projection.clone(), 7)
+            .unwrap();
+        journal_writer
+            .append_region_correction_record(
+                RegionCorrectionV1 {
+                    correction_id: "readonly-saved-correction".to_owned(),
+                    projection_id: projection_id.clone(),
+                    ink: projection.ink.clone(),
+                    action: crate::journal::RegionCorrectionActionV1::SetText(saved_text.clone()),
+                },
+                8,
+            )
+            .unwrap();
+        journal_writer.write_snapshot(&snapshot_path).unwrap();
+        journal_writer.flush().unwrap();
+        drop(journal_writer);
+        let canonical = read_journal(&project_path).unwrap();
+        let journal_hash_before = capacity_file_sha256(&project_path);
+        let snapshot_hash_before = capacity_file_sha256(&snapshot_path);
+        let readonly_formats = export::ExportFormats {
+            markdown: true,
+            html: true,
+            docx: true,
+            pdf: true,
+        };
+        let expected_projection_bundle = export::build_selected_region_bundle_with_formats(
+            &canonical.state,
+            &projection_id,
+            &projection.ink,
+            std::slice::from_ref(&target_a),
+            readonly_formats,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .expect("canonical production builder must render the exact readonly projection ink");
+        let mut scene =
+            CanvasScene::from_journal(&canonical.state, PROVISIONAL_DIRECT_SOURCE_API).unwrap();
+        scene.select_target(Some(target_a.clone())).unwrap();
+
+        let dummy_path = test_directory.join("readonly-controller-dummy.inkj");
+        let dummy_writer = JournalWriter::create(
+            dummy_path,
+            JournalHeader {
+                journal_id: "readonly-controller-dummy".to_owned(),
+                session_id: session_id.to_owned(),
+                config_id: Some("f4-synthetic-config".to_owned()),
+                device_model_declared: None,
+                tilt_supported_declared: Some(false),
+            },
+        )
+        .unwrap();
+        let mut app = make_test_app(
+            project_path.clone(),
+            journal_id.to_owned(),
+            session_id.to_owned(),
+            ProjectWriterHandle::spawn(dummy_writer).unwrap(),
+            None,
+            scene,
+            Instant::now(),
+        );
+        app.finish_project_writer()
+            .expect("controller fixture writer must close independently of source project");
+
+        let candidate =
+            journal::JournalOpenCandidate::open_shared_for_test(project_path.clone()).unwrap();
+        let mode = candidate
+            .start_current_schema(
+                &snapshot_path,
+                StartupSessionBatch {
+                    session_id: "readonly-ui-session-must-not-append".to_owned(),
+                    started_at_unix_ns: 1_800_000_000_000_000_000,
+                    config_id: Some("readonly-ui-config".to_owned()),
+                    provenance: "synthetic read-only UI fixture".to_owned(),
+                    metadata: vec![JournalMetadata {
+                        scope: MetadataScope::Session,
+                        scope_id: "readonly-ui-session-must-not-append".to_owned(),
+                        source_api: None,
+                        device_id: None,
+                        key: "readonly-startup-must-not-append".to_owned(),
+                        value: "synthetic".to_owned(),
+                        provenance: "synthetic read-only UI fixture".to_owned(),
+                        app_arrival_elapsed_ns: 0,
+                    }],
+                    preflight_only_metadata: Vec::new(),
+                },
+            )
+            .unwrap();
+        let ProjectStartupMode::ReadOnly(readonly) = mode else {
+            panic!("an active shared reader must produce a read-only project view")
+        };
+        assert_eq!(
+            readonly.reason,
+            journal::ReadOnlyProjectReason::ReadOnlyLease
+        );
+        assert_eq!(readonly.snapshot_disposition, SnapshotDisposition::Used);
+        assert_eq!(readonly.state.as_ref(), &canonical.state);
+        let correction_session = CorrectionSession::open(&readonly.state, &projection_id).unwrap();
+        assert!(!correction_session.is_dirty());
+
+        app.read_only_project = Some(readonly);
+        app.project_writer = None;
+        app.session_writer = None;
+        app.session_path = None;
+        app.session_writer_failed = true;
+        app.local_convert_provider = None;
+        app.correction_session = Some(correction_session);
+        app.correction_panel_status = read_only_project_status(
+            app.read_only_project
+                .as_ref()
+                .expect("read-only test context is installed"),
+        );
+        app.client_size = Some((960, 720));
+        app.canvas_origin = Some(CanvasOrigin {
+            x_screen_px: 0,
+            y_screen_px: 0,
+        });
+        app.project_window_launch_override = Some(Vec::new());
+        app.export_formats = readonly_formats;
+        let competing_writer_error = match JournalWriter::open_append(project_path.clone()) {
+            Err(error) => error,
+            Ok(_) => panic!("verified read-only view must retain its shared source lease"),
+        };
+        assert_eq!(
+            competing_writer_error.kind,
+            journal::JournalErrorKind::WriterLeaseBusy
+        );
+        app.set_canvas_tool(CanvasTool::Select);
+        let layout = app.correction_pane_layout().unwrap();
+        let actions = layout
+            .action_hit_targets
+            .iter()
+            .map(|(_, action)| *action)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actions,
+            vec![CorrectionPaneAction::Copy, CorrectionPaneAction::Export]
+        );
+        assert!(layout.provider_path_row.is_none());
+        assert!(layout.provider_id_row.is_none());
+        assert!(layout.load_config_row.is_none());
+        assert!(layout.export_path_row.is_some());
+        assert!(layout.lines.iter().any(|line| line.contains("READ ONLY")));
+        assert_eq!(
+            app.read_only_correction_copy_payload().as_deref(),
+            Some(saved_text.as_str())
+        );
+        app.dispatch_pane_action(CorrectionPaneAction::Copy);
+        assert!(
+            app.correction_panel_status
+                .contains("Clipboard is unavailable")
+        );
+
+        let correction_text_before = app.correction_session.as_ref().unwrap().text().to_owned();
+        app.correction_focus = CorrectionPaneFocus::CorrectionEditor;
+        app.focused_insert_text("forbidden readonly edit");
+        app.handle_ime_event(Ime::Commit("forbidden IME edit".to_owned()));
+        assert!(!app.correction_session.as_ref().unwrap().is_dirty());
+        assert_eq!(
+            app.correction_session.as_ref().unwrap().text(),
+            correction_text_before
+        );
+        assert!(!app.set_correction_focus(CorrectionPaneFocus::ProviderConfigPath));
+        app.dispatch_pane_action(CorrectionPaneAction::Save);
+        app.dispatch_pane_action(CorrectionPaneAction::Reset);
+        app.dispatch_pane_action(CorrectionPaneAction::Cancel);
+        app.dispatch_pane_action(CorrectionPaneAction::LoadProviderConfig);
+        app.submit_project_edit(
+            EditCommand::StrokeVisibility {
+                targets: vec![target_a.clone()],
+                visible: false,
+            },
+            "readonly test edit",
+        );
+        app.submit_project_undo_redo(false, "readonly undo");
+        app.queue_selected_move_from_view(10.0, 0.0);
+        app.set_canvas_tool(CanvasTool::Pen);
+        app.start_or_cancel_convert();
+        assert_eq!(app.canvas_scene.tool(), CanvasTool::Select);
+        assert!(app.project_writer.is_none());
+        assert!(app.pending_correction.is_none());
+        assert!(app.pending_convert.is_none());
+        assert!(app.provider_worker.is_none());
+        assert_eq!(
+            app.correction_session.as_ref().unwrap().text(),
+            correction_text_before
+        );
+        assert_eq!(
+            app.read_only_correction_copy_payload().as_deref(),
+            Some(saved_text.as_str())
+        );
+
+        app.dispatch_pane_action(CorrectionPaneAction::NewProject);
+        app.dispatch_pane_action(CorrectionPaneAction::OpenProject);
+        assert_eq!(app.project_window_launch_override, Some(vec![false, true]));
+
+        let first_export = test_directory.join("readonly-projection-export");
+        app.export_path_editor =
+            CorrectionTextEditor::new(&first_export.to_string_lossy()).unwrap();
+        app.start_export();
+        assert!(matches!(
+            app.pending_export.as_ref().map(|pending| &pending.source),
+            Some(PendingExportSource::ReadOnlyVerified {
+                source,
+                ..
+            }) if matches!(
+                source.as_ref(),
+                PendingExportSource::Projection { projection_id: id, .. }
+                    if id == &projection_id
+            )
+        ));
+        assert!(
+            app.pending_export
+                .as_ref()
+                .is_some_and(|pending| pending.read_only_lease.is_some())
+        );
+        wait_for_app(&mut app, Duration::from_secs(60), |app| {
+            app.pending_export.is_none() && app.correction_panel_status.contains("export completed")
+        });
+        let markdown = fs::read_to_string(first_export.join("document.md")).unwrap();
+        let html = fs::read_to_string(first_export.join("index.html")).unwrap();
+        let png = fs::read(first_export.join("assets/selected-region.png")).unwrap();
+        let docx = fs::read(first_export.join("document.docx")).unwrap();
+        let pdf = fs::read(first_export.join("document.pdf")).unwrap();
+        let markdown_saved_text = saved_text.replace('-', "\\-");
+        assert!(markdown.contains(&markdown_saved_text));
+        assert!(markdown.contains("Projection identity SHA-256"));
+        assert!(html.contains(&saved_text));
+        assert!(html.contains("src=\"assets/selected-region.png\""));
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(png.len() <= canvas::MAX_CANONICAL_RASTER_PNG_BYTES);
+        assert_eq!(png, expected_projection_bundle.selected_ink_png);
+        assert!(docx.starts_with(b"PK\x03\x04"));
+        assert!(pdf.starts_with(b"%PDF-"));
+        let private_values = [
+            test_directory.to_string_lossy().into_owned(),
+            project_path.to_string_lossy().into_owned(),
+            snapshot_path.to_string_lossy().into_owned(),
+            first_export.to_string_lossy().into_owned(),
+            journal_id.to_owned(),
+            session_id.to_owned(),
+            target_a.stroke_id.clone(),
+            target_b.stroke_id.clone(),
+            projection_id.clone(),
+            "readonly-saved-correction".to_owned(),
+            private_provider_id,
+            private_provider_version,
+            private_model_version,
+            private_resource_version,
+            private_configuration_id,
+            private_configuration_fingerprint,
+        ];
+        for value in &private_values {
+            assert!(
+                !markdown.contains(value),
+                "Markdown leaked private value {value}"
+            );
+            assert!(!html.contains(value), "HTML leaked private value {value}");
+        }
+        let published_files = [
+            "document.md",
+            "index.html",
+            "document.docx",
+            "document.pdf",
+            "assets/selected-region.png",
+        ];
+        let published_hashes = published_files
+            .iter()
+            .map(|name| capacity_file_sha256(&first_export.join(name)))
+            .collect::<Vec<_>>();
+        app.start_export();
+        wait_for_app(&mut app, Duration::from_secs(60), |app| {
+            app.pending_export.is_none() && app.correction_panel_status.contains("already exists")
+        });
+        for (name, expected_hash) in published_files.iter().zip(&published_hashes) {
+            let current_hash = capacity_file_sha256(&first_export.join(name));
+            assert_eq!(
+                current_hash.as_str(),
+                expected_hash.as_str(),
+                "no-clobber export changed the existing {name} file"
+            );
+        }
+
+        app.canvas_cursor_client = Some((300.0, 160.0));
+        app.handle_canvas_mouse_button(MouseButton::Left, ElementState::Pressed);
+        app.handle_canvas_mouse_button(MouseButton::Left, ElementState::Released);
+        assert_eq!(
+            app.canvas_scene.selected_targets().unwrap(),
+            vec![target_b.clone()]
+        );
+        assert!(
+            app.read_only_correction_copy_payload().is_none(),
+            "saved correction text must not be copied for another ink selection"
+        );
+        let second_export = test_directory.join("readonly-ink-only-export");
+        app.export_path_editor =
+            CorrectionTextEditor::new(&second_export.to_string_lossy()).unwrap();
+        app.start_export();
+        assert!(matches!(
+            app.pending_export.as_ref().map(|pending| &pending.source),
+            Some(PendingExportSource::ReadOnlyVerified {
+                source,
+                ..
+            }) if matches!(source.as_ref(), PendingExportSource::InkOnly { .. })
+        ));
+        wait_for_app(&mut app, Duration::from_secs(60), |app| {
+            app.pending_export.is_none() && app.correction_panel_status.contains("export completed")
+        });
+        let ink_only_markdown = fs::read_to_string(second_export.join("document.md")).unwrap();
+        let ink_only_html = fs::read_to_string(second_export.join("index.html")).unwrap();
+        let ink_only_png = fs::read(second_export.join("assets/selected-region.png")).unwrap();
+        let ink_only_docx = fs::read(second_export.join("document.docx")).unwrap();
+        let ink_only_pdf = fs::read(second_export.join("document.pdf")).unwrap();
+        assert!(ink_only_markdown.contains("ink-only export"));
+        assert!(ink_only_markdown.contains("Original selected ink"));
+        assert!(!ink_only_markdown.contains(&saved_text));
+        assert!(!ink_only_markdown.contains("Projection identity SHA-256"));
+        assert!(ink_only_html.contains("ink-only export"));
+        assert!(!ink_only_html.contains(&saved_text));
+        assert!(ink_only_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(ink_only_docx.starts_with(b"PK\x03\x04"));
+        assert!(ink_only_pdf.starts_with(b"%PDF-"));
+        for value in &private_values {
+            assert!(!ink_only_markdown.contains(value));
+            assert!(!ink_only_html.contains(value));
+        }
+        let private_second_export_path = second_export.to_string_lossy();
+        assert!(!ink_only_markdown.contains(private_second_export_path.as_ref()));
+        assert!(!ink_only_html.contains(private_second_export_path.as_ref()));
+
+        app.canvas_cursor_client = Some((300.0, 160.0));
+        app.handle_canvas_mouse_button(MouseButton::Middle, ElementState::Pressed);
+        let pan_before = app.canvas_viewport.pan();
+        app.update_canvas_pan_drag((330.0, 180.0));
+        assert_ne!(app.canvas_viewport.pan(), pan_before);
+        app.handle_canvas_mouse_button(MouseButton::Middle, ElementState::Released);
+
+        app.canvas_scene
+            .select_target(Some(target_a.clone()))
+            .unwrap();
+        for (message_sequence, message_kind) in
+            [(1, PointerMessageKind::Down), (2, PointerMessageKind::Up)]
+        {
+            let mut batch = direct_ui_batch(message_sequence, message_kind, 330, 180);
+            batch.samples[0].pointer_flags_raw = match message_kind {
+                PointerMessageKind::Down => {
+                    windows_sys::Win32::UI::Input::Pointer::POINTER_FLAG_INCONTACT
+                        | windows_sys::Win32::UI::Input::Pointer::POINTER_FLAG_DOWN
+                }
+                PointerMessageKind::Up => windows_sys::Win32::UI::Input::Pointer::POINTER_FLAG_UP,
+                _ => 0,
+            };
+            app.probe_state
+                .borrow_mut()
+                .record(ProbeRecord::DirectPenHistory(batch));
+        }
+        app.process_pending_project_capture();
+        assert_eq!(app.canvas_scene.selected_targets().unwrap(), vec![target_b]);
+        assert_eq!(app.direct_input_tracker.active_stroke_count(), 0);
+        assert!(!app.canvas_scene.has_preview_strokes());
+        assert!(app.project_writer.is_none());
+        app.request_close();
+        assert_eq!(app.close_state, CloseState::Draining);
+        assert_eq!(capacity_file_sha256(&project_path), journal_hash_before);
+        assert_eq!(capacity_file_sha256(&snapshot_path), snapshot_hash_before);
+        drop(app);
+        assert_eq!(read_journal(&project_path).unwrap().state, canonical.state);
+    }
+
+    #[test]
     #[ignore = "guarded hosted Windows ink-only export without a stored provider projection"]
     fn ink_only_export_without_projection_or_provider_publishes_selected_ink() {
         require_native_ui_test_opt_in();
@@ -15010,6 +16411,395 @@ mod f4_convert_mock_pipeline_tests {
             sizes[sizes.len() / 2],
             sizes[p95_index],
             *sizes.last().unwrap(),
+        )
+    }
+
+    fn verify_near_byte_startup_falls_back_without_a_partial_epoch(
+        fixture_root: &std::path::Path,
+    ) -> (u64, u64, usize, u64, u64, u64) {
+        let journal_path = fixture_root.join("readonly-startup-near-byte.inkj");
+        let session_id = "near-byte-startup-source";
+        let fixture_header = JournalHeader {
+            journal_id: "synthetic-near-byte-startup".to_owned(),
+            session_id: session_id.to_owned(),
+            config_id: Some("synthetic-near-byte-config".to_owned()),
+            device_model_declared: None,
+            tilt_supported_declared: Some(false),
+        };
+        drop(
+            JournalWriter::create(journal_path.clone(), fixture_header)
+                .expect("near-byte startup fixture journal must be new"),
+        );
+        let filler_value = "f".repeat(MAX_JOURNAL_TEXT_BYTES);
+        let checkpoint_target = journal::MAX_JOURNAL_BYTES * 7 / 8;
+        let mut filler_rows = 0usize;
+        let mut prefix_bytes = fs::metadata(&journal_path).unwrap().len();
+        let output = fs::OpenOptions::new()
+            .append(true)
+            .open(&journal_path)
+            .expect("near-byte fixture journal must reopen for fixed synthetic rows");
+        let mut output = std::io::BufWriter::new(output);
+        while prefix_bytes < checkpoint_target {
+            let metadata = JournalMetadata {
+                scope: MetadataScope::Session,
+                scope_id: session_id.to_owned(),
+                source_api: None,
+                device_id: None,
+                key: format!("near-byte-filler-{filler_rows:05}"),
+                value: filler_value.clone(),
+                provenance: "fixed synthetic startup preflight fixture".to_owned(),
+                app_arrival_elapsed_ns: u128::from(filler_rows as u64),
+            };
+            let record = JournalRecord {
+                sequence: filler_rows as u64 + 1,
+                app_epoch_id: session_id.to_owned(),
+                event: JournalEvent::Metadata(metadata),
+            };
+            let line = journal::encode_record_for_capacity_proof(&record)
+                .expect("production metadata serializer must encode near-byte fixture rows");
+            assert!(line.len() <= journal::MAX_JOURNAL_LINE_BYTES);
+            prefix_bytes = prefix_bytes.saturating_add(line.len() as u64);
+            output
+                .write_all(&line)
+                .expect("bounded synthetic near-byte metadata row must write");
+            filler_rows = filler_rows.saturating_add(1);
+            assert!(filler_rows < journal::MAX_JOURNAL_RECORDS / 2);
+        }
+        output.flush().unwrap();
+        output.get_ref().sync_all().unwrap();
+        drop(output);
+        assert_eq!(fs::metadata(&journal_path).unwrap().len(), prefix_bytes);
+        assert!(prefix_bytes >= checkpoint_target);
+        assert!(
+            prefix_bytes
+                <= checkpoint_target.saturating_add(journal::MAX_JOURNAL_LINE_BYTES as u64)
+        );
+        let prefix_sha256 = capacity_file_sha256(&journal_path);
+        let snapshot_path = journal::default_snapshot_path(&journal_path);
+        assert!(!snapshot_path.exists());
+
+        let candidate = journal::JournalOpenCandidate::open(journal_path.clone())
+            .expect("near-byte prefix must parse under its owned exclusive lease");
+        let startup_session_id = "near-byte-startup-candidate";
+        let metadata_value = "s".repeat(MAX_JOURNAL_TEXT_BYTES);
+        let slack_bytes = journal::MAX_JOURNAL_BYTES.saturating_sub(prefix_bytes);
+        let metadata_count = usize::try_from(
+            slack_bytes / u64::try_from(MAX_JOURNAL_TEXT_BYTES).unwrap_or(u64::MAX) + 2,
+        )
+        .expect("synthetic startup row count fits usize");
+        let metadata = (0..metadata_count)
+            .map(|index| JournalMetadata {
+                scope: MetadataScope::Session,
+                scope_id: startup_session_id.to_owned(),
+                source_api: None,
+                device_id: None,
+                key: format!("startup-value-{index:05}"),
+                value: metadata_value.clone(),
+                provenance: "fixed synthetic startup preflight fixture".to_owned(),
+                app_arrival_elapsed_ns: 0,
+            })
+            .collect::<Vec<_>>();
+        let startup = StartupSessionBatch {
+            session_id: startup_session_id.to_owned(),
+            started_at_unix_ns: 1_800_000_000_000_000_000,
+            config_id: Some("synthetic-near-byte-startup".to_owned()),
+            provenance: "fixed synthetic near-byte startup batch".to_owned(),
+            metadata,
+            preflight_only_metadata: startup_canvas_origin_reservations(startup_session_id),
+        };
+        let fitting_prefix = StartupSessionBatch {
+            session_id: startup.session_id.clone(),
+            started_at_unix_ns: startup.started_at_unix_ns,
+            config_id: startup.config_id.clone(),
+            provenance: startup.provenance.clone(),
+            metadata: startup.metadata[..10].to_vec(),
+            preflight_only_metadata: startup.preflight_only_metadata.clone(),
+        };
+        candidate
+            .preflight_startup_batch_for_test(&fitting_prefix)
+            .expect("the first startup rows fit the synthetic near-byte prefix");
+        let preflight_error = candidate
+            .preflight_startup_batch_for_test(&startup)
+            .expect_err("the complete startup batch must exceed the remaining byte capacity");
+        assert_eq!(
+            preflight_error.storage_limit,
+            Some(JournalStorageLimit::FileBytes)
+        );
+
+        let mode = candidate
+            .start_current_schema(&snapshot_path, startup)
+            .expect("capacity preflight must produce a verified read-only project");
+        let ProjectStartupMode::ReadOnly(readonly) = mode else {
+            panic!("partial startup fit must select read-only mode before any row is written")
+        };
+        assert_eq!(
+            readonly.reason,
+            journal::ReadOnlyProjectReason::StorageCapacity(JournalStorageLimit::FileBytes)
+        );
+        assert_eq!(readonly.valid_prefix_bytes, prefix_bytes);
+        let last_sequence = readonly.state.last_sequence;
+        assert_eq!(last_sequence, filler_rows as u64);
+        assert!(!readonly.state.has_session_id("near-byte-startup-candidate"));
+        drop(readonly);
+        assert_eq!(capacity_file_sha256(&journal_path), prefix_sha256);
+        assert!(!snapshot_path.exists());
+        assert_eq!(fs::metadata(&journal_path).unwrap().len(), prefix_bytes);
+
+        let writable_candidate = journal::JournalOpenCandidate::open(journal_path.clone())
+            .expect("same near-byte prefix must reopen under an exclusive lease");
+        let writable_mode = writable_candidate
+            .start_current_schema(&snapshot_path, fitting_prefix)
+            .expect("smaller complete startup batch must fit the remaining byte capacity");
+        let ProjectStartupMode::Writable {
+            mut writer,
+            path: writable_path,
+        } = writable_mode
+        else {
+            panic!("complete smaller startup batch must remain writable")
+        };
+        assert_eq!(writable_path, journal_path);
+        assert_eq!(writer.replay_state().last_sequence, last_sequence + 11);
+        for origin_metadata in startup_canvas_origin_metadata(
+            "near-byte-startup-candidate",
+            CanvasOrigin {
+                x_screen_px: 120,
+                y_screen_px: 240,
+            },
+            123,
+        ) {
+            writer
+                .append_metadata(origin_metadata)
+                .expect("reserved actual origin rows must fit after the startup batch");
+        }
+        assert_eq!(writer.replay_state().last_sequence, last_sequence + 13);
+        writer.flush().unwrap();
+        drop(writer);
+        let writable_state = read_journal(&journal_path).unwrap();
+        assert!(
+            writable_state
+                .state
+                .has_session_id("near-byte-startup-candidate")
+        );
+        assert_eq!(
+            writable_state
+                .state
+                .metadata_history
+                .iter()
+                .filter(|entry| entry.metadata.scope_id == "near-byte-startup-candidate")
+                .count(),
+            12
+        );
+        assert!(writable_state.state.metadata_history.iter().any(|entry| {
+            entry.metadata.key == "canvas-origin-x-screen-px" && entry.metadata.value == "120"
+        }));
+        assert!(writable_state.state.metadata_history.iter().any(|entry| {
+            entry.metadata.key == "canvas-origin-y-screen-px" && entry.metadata.value == "240"
+        }));
+        assert!(fs::metadata(&journal_path).unwrap().len() <= journal::MAX_JOURNAL_BYTES);
+        drop(writable_state);
+        let near_byte_startup_prefix_bytes = prefix_bytes;
+
+        let origin_session_id = "origin-boundary-startup";
+        let origin_startup_metadata = vec![JournalMetadata {
+            scope: MetadataScope::Session,
+            scope_id: origin_session_id.to_owned(),
+            source_api: None,
+            device_id: None,
+            key: "origin-boundary-startup-row".to_owned(),
+            value: "fits before the reserved origin rows".to_owned(),
+            provenance: "fixed synthetic origin reservation fixture".to_owned(),
+            app_arrival_elapsed_ns: 0,
+        }];
+        let origin_startup_without_reservation = StartupSessionBatch {
+            session_id: origin_session_id.to_owned(),
+            started_at_unix_ns: 1_800_000_000_000_000_000,
+            config_id: Some("origin-boundary-config".to_owned()),
+            provenance: "fixed synthetic origin reservation fixture".to_owned(),
+            metadata: origin_startup_metadata.clone(),
+            preflight_only_metadata: Vec::new(),
+        };
+        let origin_startup_with_reservation = StartupSessionBatch {
+            preflight_only_metadata: startup_canvas_origin_reservations(origin_session_id),
+            ..StartupSessionBatch {
+                session_id: origin_startup_without_reservation.session_id.clone(),
+                started_at_unix_ns: origin_startup_without_reservation.started_at_unix_ns,
+                config_id: origin_startup_without_reservation.config_id.clone(),
+                provenance: origin_startup_without_reservation.provenance.clone(),
+                metadata: origin_startup_metadata,
+                preflight_only_metadata: Vec::new(),
+            }
+        };
+        assert_eq!(
+            origin_startup_with_reservation
+                .preflight_only_metadata
+                .len(),
+            2
+        );
+        let state_before_origin_boundary = read_journal(&journal_path).unwrap().state;
+        let origin_sizing_candidate = journal::JournalOpenCandidate::open(journal_path.clone())
+            .expect("near-cap origin reservation prefix must hold an exclusive lease");
+        let startup_without_origin_bytes = origin_sizing_candidate
+            .startup_batch_encoded_bytes_for_test(&origin_startup_without_reservation)
+            .expect("actual startup epoch and metadata must serialize under the line cap");
+        let startup_with_origin_bytes = origin_sizing_candidate
+            .startup_batch_encoded_bytes_for_test(&origin_startup_with_reservation)
+            .expect("origin reservations must serialize under the line cap");
+        let origin_reservation_bytes =
+            startup_with_origin_bytes.saturating_sub(startup_without_origin_bytes);
+        assert!(origin_reservation_bytes > 0);
+        let origin_boundary_target_bytes = journal::MAX_JOURNAL_BYTES
+            .saturating_sub(startup_with_origin_bytes)
+            .saturating_add(1);
+        let mut prefix_bytes = fs::metadata(&journal_path).unwrap().len();
+        assert!(prefix_bytes < origin_boundary_target_bytes);
+        let filler_session_id = state_before_origin_boundary.current_session_id.clone();
+        let mut next_sequence = state_before_origin_boundary.last_sequence + 1;
+        drop(state_before_origin_boundary);
+        drop(origin_sizing_candidate);
+
+        let origin_filler_value = "o".repeat(MAX_JOURNAL_TEXT_BYTES);
+        let encode_origin_filler = |sequence: u64, value: String| {
+            let metadata = JournalMetadata {
+                scope: MetadataScope::Session,
+                scope_id: filler_session_id.clone(),
+                source_api: None,
+                device_id: None,
+                key: format!("origin-boundary-filler-{sequence:06}"),
+                value,
+                provenance: "fixed synthetic origin reservation filler".to_owned(),
+                app_arrival_elapsed_ns: 0,
+            };
+            journal::encode_record_for_capacity_proof(&JournalRecord {
+                sequence,
+                app_epoch_id: filler_session_id.clone(),
+                event: JournalEvent::Metadata(metadata),
+            })
+            .expect("production encoder must serialize fixed origin-boundary filler")
+        };
+        let output = fs::OpenOptions::new()
+            .append(true)
+            .open(&journal_path)
+            .expect("origin-boundary prefix must reopen for bounded synthetic filler");
+        let mut output = std::io::BufWriter::new(output);
+        let mut origin_filler_records = 0usize;
+        loop {
+            assert!(next_sequence < journal::MAX_JOURNAL_RECORDS as u64);
+            let full_line = encode_origin_filler(next_sequence, origin_filler_value.clone());
+            let empty_line = encode_origin_filler(next_sequence, String::new());
+            assert!(full_line.len() <= journal::MAX_JOURNAL_LINE_BYTES);
+            let remaining_bytes = origin_boundary_target_bytes.saturating_sub(prefix_bytes);
+            if remaining_bytes >= full_line.len() as u64 {
+                let bytes_after_full = remaining_bytes - full_line.len() as u64;
+                if bytes_after_full == 0 {
+                    output.write_all(&full_line).unwrap();
+                    origin_filler_records = origin_filler_records.saturating_add(1);
+                    break;
+                }
+                let next_empty_line =
+                    encode_origin_filler(next_sequence.saturating_add(1), String::new());
+                if bytes_after_full >= next_empty_line.len() as u64 {
+                    output.write_all(&full_line).unwrap();
+                    prefix_bytes = prefix_bytes.saturating_add(full_line.len() as u64);
+                    origin_filler_records = origin_filler_records.saturating_add(1);
+                    next_sequence = next_sequence.saturating_add(1);
+                    continue;
+                }
+
+                let shorten_by = usize::try_from(next_empty_line.len() as u64 - bytes_after_full)
+                    .expect("origin-boundary adjustment must fit usize");
+                assert!(shorten_by <= MAX_JOURNAL_TEXT_BYTES);
+                let shortened_line = encode_origin_filler(
+                    next_sequence,
+                    "o".repeat(MAX_JOURNAL_TEXT_BYTES - shorten_by),
+                );
+                assert_eq!(
+                    shortened_line.len() + next_empty_line.len(),
+                    usize::try_from(remaining_bytes).unwrap()
+                );
+                output.write_all(&shortened_line).unwrap();
+                output.write_all(&next_empty_line).unwrap();
+                origin_filler_records = origin_filler_records.saturating_add(2);
+                break;
+            }
+
+            assert!(remaining_bytes >= empty_line.len() as u64);
+            let final_value_bytes =
+                usize::try_from(remaining_bytes - empty_line.len() as u64).unwrap();
+            assert!(final_value_bytes <= MAX_JOURNAL_TEXT_BYTES);
+            let final_line = encode_origin_filler(next_sequence, "o".repeat(final_value_bytes));
+            assert_eq!(final_line.len() as u64, remaining_bytes);
+            output.write_all(&final_line).unwrap();
+            origin_filler_records = origin_filler_records.saturating_add(1);
+            break;
+        }
+        output.flush().unwrap();
+        output.get_ref().sync_all().unwrap();
+        drop(output);
+        assert_eq!(
+            fs::metadata(&journal_path).unwrap().len(),
+            origin_boundary_target_bytes
+        );
+        assert!(origin_filler_records > 0);
+        let origin_boundary_hash = capacity_file_sha256(&journal_path);
+        let origin_boundary_state = read_journal(&journal_path).unwrap().state;
+
+        let origin_candidate = journal::JournalOpenCandidate::open(journal_path.clone())
+            .expect("origin-boundary prefix must parse under its owned exclusive lease");
+        assert_eq!(
+            origin_candidate
+                .startup_batch_encoded_bytes_for_test(&origin_startup_without_reservation)
+                .unwrap(),
+            startup_without_origin_bytes
+        );
+        assert_eq!(
+            origin_candidate
+                .startup_batch_encoded_bytes_for_test(&origin_startup_with_reservation)
+                .unwrap(),
+            startup_with_origin_bytes
+        );
+        assert!(
+            origin_boundary_target_bytes.saturating_add(startup_without_origin_bytes)
+                <= journal::MAX_JOURNAL_BYTES,
+            "startup batch without the resumed origin rows must fit"
+        );
+        assert!(
+            origin_boundary_target_bytes.saturating_add(startup_with_origin_bytes)
+                > journal::MAX_JOURNAL_BYTES,
+            "reserved resumed-origin rows must exceed the remaining byte capacity"
+        );
+        origin_candidate
+            .preflight_startup_batch_for_test(&origin_startup_without_reservation)
+            .expect("session startup batch alone must fit the origin-boundary prefix");
+        let origin_error = origin_candidate
+            .preflight_startup_batch_for_test(&origin_startup_with_reservation)
+            .expect_err("startup plus both reserved origin rows must not fit");
+        assert_eq!(
+            origin_error.storage_limit,
+            Some(JournalStorageLimit::FileBytes)
+        );
+        let readonly_mode = origin_candidate
+            .start_current_schema(&snapshot_path, origin_startup_with_reservation)
+            .expect("origin reservation overflow must open a read-only project");
+        let ProjectStartupMode::ReadOnly(origin_readonly) = readonly_mode else {
+            panic!("startup origin reservation overflow must not write any startup rows")
+        };
+        assert_eq!(
+            origin_readonly.reason,
+            journal::ReadOnlyProjectReason::StorageCapacity(JournalStorageLimit::FileBytes)
+        );
+        assert_eq!(origin_readonly.state.as_ref(), &origin_boundary_state);
+        let origin_boundary_records = origin_readonly.state.last_sequence;
+        assert!(!origin_readonly.state.has_session_id(origin_session_id));
+        drop(origin_readonly);
+        assert_eq!(capacity_file_sha256(&journal_path), origin_boundary_hash);
+        drop(origin_boundary_state);
+        (
+            near_byte_startup_prefix_bytes,
+            last_sequence,
+            metadata_count,
+            origin_boundary_target_bytes,
+            origin_reservation_bytes,
+            origin_boundary_records,
         )
     }
 
@@ -16361,6 +18151,15 @@ mod f4_convert_mock_pipeline_tests {
         assert!(byte_max_line_bytes < journal::MAX_JOURNAL_LINE_BYTES);
         drop(byte_read);
 
+        let (
+            readonly_startup_near_byte_prefix_bytes,
+            readonly_startup_near_byte_prefix_records,
+            readonly_startup_full_batch_metadata_rows,
+            readonly_startup_origin_boundary_prefix_bytes,
+            readonly_startup_origin_reservation_bytes,
+            readonly_startup_origin_boundary_records,
+        ) = verify_near_byte_startup_falls_back_without_a_partial_epoch(&fixture_root);
+
         let peak_working_set_bytes = current_process_peak_working_set_bytes()
             .expect("hosted Windows process peak working set must be measurable");
         assert!(
@@ -16511,7 +18310,25 @@ mod f4_convert_mock_pipeline_tests {
                 "controller_pending_down_retained_after_cancel_and_failed_save": 1,
                 "controller_diagnostic_flush_preserved_failed_suffix": 1,
                 "controller_correction_save_failure_kept_draft": 1,
-                "file_byte_limit_bytes": journal::MAX_JOURNAL_BYTES
+                "file_byte_limit_bytes": journal::MAX_JOURNAL_BYTES,
+                "readonly_startup_near_byte_prefix_bytes": readonly_startup_near_byte_prefix_bytes,
+                "readonly_startup_near_byte_prefix_records":
+                    readonly_startup_near_byte_prefix_records,
+                "readonly_startup_full_batch_metadata_rows":
+                    readonly_startup_full_batch_metadata_rows,
+                "readonly_startup_partial_batch_preflighted": 1,
+                "readonly_startup_smaller_batch_writable": 1,
+                "readonly_startup_prefix_unchanged": 1,
+                "readonly_origin_boundary_prefix_bytes":
+                    readonly_startup_origin_boundary_prefix_bytes,
+                "readonly_startup_reserved_origin_rows": 2,
+                "readonly_startup_origin_reservation_bytes":
+                    readonly_startup_origin_reservation_bytes,
+                "readonly_startup_origin_boundary_records":
+                    readonly_startup_origin_boundary_records,
+                "readonly_startup_metadata_batch_fits_without_origin_rows": 1,
+                "readonly_startup_origin_reservations_force_readonly": 1,
+                "readonly_startup_origin_boundary_prefix_unchanged": 1
             }),
         ] {
             let serde_json::Value::Object(fields) = section else {
