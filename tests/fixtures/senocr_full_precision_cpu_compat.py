@@ -27,6 +27,7 @@ ALLOWED_BRANCHES = frozenset(
         "feat/project-workflow",
         "fix/project-capacity-recovery",
         "feat/project-load-recovery",
+        "feat/windows-preview-package",
         "feat/benchmark-fidelity",
         "feat/benchmark-observability",
         "feat/benchmark-resources",

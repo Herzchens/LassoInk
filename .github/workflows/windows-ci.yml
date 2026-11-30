@@ -32,6 +32,10 @@ jobs:
             throw "Expected $env:EXPECTED_HEAD_SHA; got $actual"
           }
 
+      - name: Parse preview release PowerShell without executing release logic
+        shell: pwsh
+        run: .\scripts\validate_windows_preview_release_powershell.ps1
+
       - name: Install pinned Rust toolchain
         shell: pwsh
         run: rustup toolchain install 1.100.0 --profile minimal --component clippy --component rustfmt --target x86_64-pc-windows-msvc
@@ -51,6 +55,134 @@ jobs:
       - name: Build
         shell: pwsh
         run: cargo +1.100.0 build --locked --workspace
+
+  windows-preview-package:
+    name: Build and audit experimental Windows preview package
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.repository == 'Herzchens/LassoInk' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.head.ref == 'feat/windows-preview-package'
+    needs:
+      - verify
+      - native-ui
+      - raster-reference-protocol
+      - raster-cpu-compatibility
+      - document-export
+      - project-workflow-capacity
+      - html-file-preview
+    runs-on: windows-2025
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - name: Guard exact same-repository hosted PR before checkout or build
+        shell: pwsh
+        env:
+          EXPECTED_REPOSITORY: ${{ github.repository }}
+          EXPECTED_EVENT: ${{ github.event_name }}
+          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EXPECTED_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name || '' }}
+          EXPECTED_HEAD_REF: ${{ github.event.pull_request.head.ref || '' }}
+          EXPECTED_BASE_REF: ${{ github.event.pull_request.base.ref || '' }}
+        run: |
+          if ($env:EXPECTED_REPOSITORY -cne 'Herzchens/LassoInk') { throw 'Official repository guard failed.' }
+          if ($env:EXPECTED_EVENT -cne 'pull_request') { throw 'Pull request event is required.' }
+          if ($env:EXPECTED_HEAD_REPOSITORY -cne 'Herzchens/LassoInk') { throw 'Same-repository PR head is required.' }
+          if ($env:EXPECTED_BASE_REF -cne 'main') { throw 'The preview package PR must target main.' }
+          if ($env:EXPECTED_HEAD_REF -cne 'feat/windows-preview-package' -or $env:GITHUB_HEAD_REF -cne $env:EXPECTED_HEAD_REF) { throw 'The preview package branch guard failed.' }
+          if ($env:EXPECTED_HEAD_SHA -notmatch '^[0-9a-f]{40}$') { throw 'Exact PR head SHA is invalid.' }
+          if ($env:CI -cne 'true' -or $env:GITHUB_ACTIONS -cne 'true') { throw 'GitHub Actions guard failed.' }
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') { throw 'GitHub-hosted Windows x64 is required.' }
+
+      - name: Check out exact PR head without persisted credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Verify checked-out exact head SHA
+        shell: pwsh
+        env:
+          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          $actual = (git rev-parse HEAD).Trim()
+          if ($actual -cne $env:EXPECTED_HEAD_SHA) { throw 'Preview package checkout differs from the exact PR head.' }
+          if (@(git status --porcelain --untracked-files=normal).Count -ne 0) { throw 'Preview package checkout must be clean.' }
+
+      - name: Set up pinned Python x64
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.13.17'
+          architecture: x64
+          check-latest: false
+
+      - name: Run model-free package audit guard regressions
+        shell: pwsh
+        run: |
+          & python -B .\scripts\test_windows_preview_package_audit.py
+          if ($LASTEXITCODE -ne 0) { throw 'Preview package audit guard regressions failed.' }
+
+      - name: Prepare isolated runner-temp build roots
+        id: prepare
+        shell: pwsh
+        run: |
+          $runnerTemp = [System.IO.Path]::GetFullPath($env:RUNNER_TEMP)
+          $previewRoot = [System.IO.Path]::GetFullPath((Join-Path $runnerTemp 'lassoink-windows-preview-package'))
+          if ([System.IO.Path]::GetDirectoryName($previewRoot) -cne $runnerTemp) { throw 'Preview package root must stay directly under RUNNER_TEMP.' }
+          if (Test-Path -LiteralPath $previewRoot) { throw 'Preview package root must be fresh.' }
+          New-Item -ItemType Directory -Path $previewRoot | Out-Null
+          $ownerToken = "$($env:GITHUB_RUN_ID):$($env:GITHUB_RUN_ATTEMPT)"
+          $ownerMarker = Join-Path $previewRoot '.preview-package-owner'
+          [System.IO.File]::WriteAllText($ownerMarker, $ownerToken, [System.Text.UTF8Encoding]::new($false))
+          Add-Content -Path $env:GITHUB_OUTPUT -Value 'preview_package_owned=true'
+          $cargoHome = Join-Path $previewRoot 'cargo-home'
+          $rustupHome = Join-Path $previewRoot 'rustup-home'
+          $targetDir = Join-Path $previewRoot 'cargo-target'
+          foreach ($path in @($cargoHome, $rustupHome, $targetDir)) { New-Item -ItemType Directory -Path $path | Out-Null }
+          Add-Content -Path $env:GITHUB_ENV -Value "CARGO_HOME=$cargoHome"
+          Add-Content -Path $env:GITHUB_ENV -Value "RUSTUP_HOME=$rustupHome"
+          Add-Content -Path $env:GITHUB_ENV -Value "CARGO_TARGET_DIR=$targetDir"
+
+      - name: Install pinned Rust toolchain and standard-library source licenses
+        shell: pwsh
+        run: rustup toolchain install 1.100.0 --profile minimal --component rust-src --component rust-docs --target x86_64-pc-windows-msvc
+
+      - name: Build allowlisted archive and create privacy-safe audit manifest
+        shell: pwsh
+        env:
+          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          $python = (Get-Command python.exe -ErrorAction Stop).Source
+          & .\scripts\build_windows_preview_package.ps1 -ExpectedHeadSha $env:EXPECTED_HEAD_SHA -PythonExe $python
+
+      - name: Upload manifest only; never upload the preview archive
+        if: always() && steps.prepare.outputs.preview_package_owned == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-preview-package-manifest-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}\lassoink-windows-preview-package\windows-preview-package-manifest.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Remove runner-owned preview package and toolchains
+        if: always()
+        shell: pwsh
+        env:
+          PREVIEW_PACKAGE_OWNER_TOKEN: ${{ github.run_id }}:${{ github.run_attempt }}
+        run: |
+          $runnerTemp = [System.IO.Path]::GetFullPath($env:RUNNER_TEMP)
+          $previewRoot = [System.IO.Path]::GetFullPath((Join-Path $runnerTemp 'lassoink-windows-preview-package'))
+          if ([System.IO.Path]::GetDirectoryName($previewRoot) -cne $runnerTemp) { throw 'Preview cleanup escaped RUNNER_TEMP.' }
+          $ownerMarker = Join-Path $previewRoot '.preview-package-owner'
+          if (Test-Path -LiteralPath $ownerMarker -PathType Leaf) {
+            $ownerToken = [System.IO.File]::ReadAllText($ownerMarker)
+            if ($ownerToken -ceq $env:PREVIEW_PACKAGE_OWNER_TOKEN) {
+              Remove-Item -LiteralPath $previewRoot -Recurse -Force
+            }
+          }
 
   native-ui:
     name: Guarded Windows and provider subprocess tests
@@ -141,6 +273,7 @@ jobs:
        github.event.pull_request.head.ref == 'feat/project-workflow' ||
        github.event.pull_request.head.ref == 'fix/project-capacity-recovery' ||
        github.event.pull_request.head.ref == 'feat/project-load-recovery' ||
+       github.event.pull_request.head.ref == 'feat/windows-preview-package' ||
        github.event.pull_request.head.ref == 'feat/benchmark-fidelity' ||
        github.event.pull_request.head.ref == 'feat/benchmark-observability' ||
        github.event.pull_request.head.ref == 'feat/benchmark-resources' ||
@@ -175,7 +308,7 @@ jobs:
           if ($env:LASSOINK_RUN_SENOCR_CPU_COMPAT -cne '1') { throw 'Explicit opt-in is required.' }
           if ($env:LASSOINK_RUN_SENOCR_M4_E2E -cne '1') { throw 'Explicit M4 worker E2E opt-in is required.' }
           if ($env:EXPECTED_HEAD_SHA -notmatch '^[0-9a-f]{40}$') { throw 'Exact head SHA is invalid.' }
-          $allowedHeadRefs = @('feat/document-exports', 'feat/project-workflow', 'fix/project-capacity-recovery', 'feat/project-load-recovery', 'feat/benchmark-fidelity', 'feat/benchmark-observability', 'feat/benchmark-resources', 'feat/experimental-convert')
+          $allowedHeadRefs = @('feat/document-exports', 'feat/project-workflow', 'fix/project-capacity-recovery', 'feat/project-load-recovery', 'feat/windows-preview-package', 'feat/benchmark-fidelity', 'feat/benchmark-observability', 'feat/benchmark-resources', 'feat/experimental-convert')
           if ($env:EXPECTED_HEAD_REPOSITORY -cne 'Herzchens/LassoInk' -or $env:EXPECTED_HEAD_REF -cnotin $allowedHeadRefs -or $env:GITHUB_HEAD_REF -cne $env:EXPECTED_HEAD_REF) { throw 'Pull request source guard failed.' }
 
       - name: Check out exact PR head or pushed commit
@@ -309,7 +442,7 @@ jobs:
         run: |
           Push-Location -LiteralPath $env:RUNNER_TEMP
           try {
-            rustup toolchain install 1.100.0 --profile minimal --component cargo --target x86_64-pc-windows-msvc
+            rustup toolchain install 1.100.0 --profile minimal --component cargo --component rustc --target x86_64-pc-windows-msvc
             if ($LASTEXITCODE -ne 0) { throw 'Pinned Rust toolchain installation failed.' }
           } finally {
             Pop-Location
@@ -327,7 +460,7 @@ jobs:
           LASSOINK_SENOCR_ASSET_ROOT: '${{ runner.temp }}\lasso-senocr-worker-assets'
           LASSOINK_SENOCR_E2E_SHARED_DIR: '${{ runner.temp }}\lasso-senocr-worker-e2e'
           LASSOINK_SENOCR_APNG_FIXTURE: '${{ runner.temp }}\senocr-apng-negative.png'
-          LASSOINK_SENOCR_EXPORT_PROOF_ENABLED: ${{ (github.event.pull_request.head.ref == 'feat/document-exports' || github.event.pull_request.head.ref == 'feat/project-workflow' || github.event.pull_request.head.ref == 'fix/project-capacity-recovery' || github.event.pull_request.head.ref == 'feat/project-load-recovery') && '1' || '0' }}
+          LASSOINK_SENOCR_EXPORT_PROOF_ENABLED: ${{ (github.event.pull_request.head.ref == 'feat/document-exports' || github.event.pull_request.head.ref == 'feat/project-workflow' || github.event.pull_request.head.ref == 'fix/project-capacity-recovery' || github.event.pull_request.head.ref == 'feat/project-load-recovery' || github.event.pull_request.head.ref == 'feat/windows-preview-package') && '1' || '0' }}
           LASSOINK_SENOCR_PRODUCTION_EXPORT_OUT: '${{ runner.temp }}\lassoink-senocr-production-export'
           LASSOINK_SENOCR_EXPORT_PROOF_DIR: '${{ runner.temp }}\lassoink-senocr-production-export-proof'
           HF_HUB_DISABLE_TELEMETRY: '1'
@@ -343,7 +476,7 @@ jobs:
         run: cargo +1.100.0 test --locked --workspace senocr_full_precision_raster_worker_integrates_with_m4_parent -- --ignored --test-threads=1
 
       - name: Set up signed Temurin for production PDF proof
-        if: github.event.pull_request.head.ref == 'feat/document-exports' || github.event.pull_request.head.ref == 'feat/project-workflow' || github.event.pull_request.head.ref == 'fix/project-capacity-recovery' || github.event.pull_request.head.ref == 'feat/project-load-recovery'
+        if: github.event.pull_request.head.ref == 'feat/document-exports' || github.event.pull_request.head.ref == 'feat/project-workflow' || github.event.pull_request.head.ref == 'fix/project-capacity-recovery' || github.event.pull_request.head.ref == 'feat/project-load-recovery' || github.event.pull_request.head.ref == 'feat/windows-preview-package'
         uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
         with:
           distribution: temurin
@@ -354,7 +487,7 @@ jobs:
           force-download: true
 
       - name: Download and verify pinned PDFBox for production PDF proof
-        if: github.event.pull_request.head.ref == 'feat/document-exports' || github.event.pull_request.head.ref == 'feat/project-workflow' || github.event.pull_request.head.ref == 'fix/project-capacity-recovery' || github.event.pull_request.head.ref == 'feat/project-load-recovery'
+        if: github.event.pull_request.head.ref == 'feat/document-exports' || github.event.pull_request.head.ref == 'feat/project-workflow' || github.event.pull_request.head.ref == 'fix/project-capacity-recovery' || github.event.pull_request.head.ref == 'feat/project-load-recovery' || github.event.pull_request.head.ref == 'feat/windows-preview-package'
         shell: pwsh
         run: |
           $runnerTemp = [IO.Path]::GetFullPath($env:RUNNER_TEMP)
@@ -382,7 +515,7 @@ jobs:
           LASSOINK_EXPECTED_HEAD_REF: ${{ github.event.pull_request.head.ref || '' }}
           LASSOINK_SENOCR_ASSET_ROOT: '${{ runner.temp }}\lasso-senocr-worker-assets'
           LASSOINK_SENOCR_E2E_SHARED_DIR: '${{ runner.temp }}\lasso-senocr-worker-e2e'
-          LASSOINK_SENOCR_EXPORT_PROOF_ENABLED: ${{ (github.event.pull_request.head.ref == 'feat/document-exports' || github.event.pull_request.head.ref == 'feat/project-workflow' || github.event.pull_request.head.ref == 'fix/project-capacity-recovery' || github.event.pull_request.head.ref == 'feat/project-load-recovery') && '1' || '0' }}
+          LASSOINK_SENOCR_EXPORT_PROOF_ENABLED: ${{ (github.event.pull_request.head.ref == 'feat/document-exports' || github.event.pull_request.head.ref == 'feat/project-workflow' || github.event.pull_request.head.ref == 'fix/project-capacity-recovery' || github.event.pull_request.head.ref == 'feat/project-load-recovery' || github.event.pull_request.head.ref == 'feat/windows-preview-package') && '1' || '0' }}
           LASSOINK_SENOCR_PRODUCTION_EXPORT_OUT: '${{ runner.temp }}\lassoink-senocr-production-export'
           LASSOINK_SENOCR_EXPORT_PROOF_DIR: '${{ runner.temp }}\lassoink-senocr-production-export-proof'
           HF_HUB_DISABLE_TELEMETRY: '1'
@@ -398,7 +531,7 @@ jobs:
         run: cargo +1.100.0 test --locked --workspace senocr_f4_convert_human_correction_export_e2e -- --ignored --test-threads=1
 
       - name: Independently inspect actual production DOCX and PDF outputs
-        if: github.event.pull_request.head.ref == 'feat/document-exports' || github.event.pull_request.head.ref == 'feat/project-workflow' || github.event.pull_request.head.ref == 'fix/project-capacity-recovery' || github.event.pull_request.head.ref == 'feat/project-load-recovery'
+        if: github.event.pull_request.head.ref == 'feat/document-exports' || github.event.pull_request.head.ref == 'feat/project-workflow' || github.event.pull_request.head.ref == 'fix/project-capacity-recovery' || github.event.pull_request.head.ref == 'feat/project-load-recovery' || github.event.pull_request.head.ref == 'feat/windows-preview-package'
         shell: pwsh
         run: |
           $runnerTemp = [IO.Path]::GetFullPath($env:RUNNER_TEMP)
@@ -686,7 +819,8 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.base.ref == 'main' &&
       (github.event.pull_request.head.ref == 'fix/project-capacity-recovery' ||
-       github.event.pull_request.head.ref == 'feat/project-load-recovery')
+       github.event.pull_request.head.ref == 'feat/project-load-recovery' ||
+       github.event.pull_request.head.ref == 'feat/windows-preview-package')
     needs: verify
     runs-on: windows-2025
     timeout-minutes: 40
@@ -713,7 +847,7 @@ jobs:
           if ($env:EXPECTED_EVENT -cne 'pull_request') { throw 'Pull request event is required.' }
           if ($env:EXPECTED_HEAD_REPOSITORY -cne 'Herzchens/LassoInk') { throw 'Same-repository PR head is required.' }
           if ($env:EXPECTED_BASE_REF -cne 'main') { throw 'The PR base must be main.' }
-          if ($env:EXPECTED_HEAD_REF -cnotin @('fix/project-capacity-recovery', 'feat/project-load-recovery')) { throw 'The capacity proof requires an owned project recovery branch.' }
+          if ($env:EXPECTED_HEAD_REF -cnotin @('fix/project-capacity-recovery', 'feat/project-load-recovery', 'feat/windows-preview-package')) { throw 'The capacity proof requires an owned project recovery branch.' }
           if ($env:GITHUB_HEAD_REF -cne $env:EXPECTED_HEAD_REF) { throw 'GitHub head ref differs from the guarded ref.' }
           if ($env:EXPECTED_HEAD_SHA -notmatch '^[0-9a-f]{40}$') { throw 'Exact PR head SHA is invalid.' }
           if ($env:CI -cne 'true' -or $env:GITHUB_ACTIONS -cne 'true') { throw 'GitHub Actions guard failed.' }

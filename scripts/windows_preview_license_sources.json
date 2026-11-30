@@ -1,0 +1,153 @@
+{
+  "schema_version": 1,
+  "preapproved_notices": [
+    {
+      "name": "docx-rs",
+      "version": "0.4.22",
+      "license_expression": "MIT",
+      "cargo_lock_checksum": "7fdf00e8af6d0b3e92d4bbf9b76f773d8b84ea80f310324ad16cbdc2e653e02c",
+      "published_repository_url": "https://github.com/bokuweb/docx-rs",
+      "local_source_path": "third_party_licenses/MIT-docx-rs.txt",
+      "upstream_license_relative_path": "LICENSE",
+      "source_locator": "https://github.com/bokuweb/docx-rs/blob/f04cf8b47a925b2b6fff850dcb75069aae89dab4/LICENSE",
+      "source_commit": "f04cf8b47a925b2b6fff850dcb75069aae89dab4"
+    },
+    {
+      "name": "pathfinder_geometry",
+      "version": "0.5.1",
+      "license_expression": "MIT/Apache-2.0",
+      "selected_license_expression": "Apache-2.0",
+      "cargo_lock_checksum": "0b7b7e7b4ea703700ce73ebf128e1450eb69c3a8329199ffbfb9b2a0418e5ad3",
+      "published_repository_url": "https://github.com/servo/pathfinder",
+      "source_commit": "a5e98fac00f433fe2ff4b2135383d82491b8bfc5",
+      "source_path_in_vcs": null,
+      "local_source_path": "LICENSE",
+      "selected_license_relative_path": "LICENSE",
+      "source_locator": "https://docs.rs/crate/pathfinder_geometry/0.5.1/source/",
+      "attribution_notice_path": "THIRD_PARTY_NOTICES.md",
+      "attribution_section_heading": "## Pathfinder geometry",
+      "attribution_required_phrases": [
+        "The Pathfinder Project Developers",
+        "Apache-2.0",
+        "MIT"
+      ]
+    }
+  ],
+  "packages": [
+    {
+      "name": "alloc-stdlib",
+      "version": "0.2.4",
+      "license_expression": "BSD-3-Clause",
+      "cargo_lock_checksum": "0e76a019e91224d279006ff972f1e984179a6e9feb050adba6ce8274aef23195",
+      "source_repository_slug": "dropbox/rust-alloc-no-stdlib",
+      "published_repository_url": "https://github.com/dropbox/rust-alloc-no-stdlib",
+      "commit": "ae42d22078b98549e987d2f03d12df7b984fde47",
+      "path_in_vcs": "alloc-stdlib",
+      "cargo_manifest_path": "alloc-stdlib/Cargo.toml",
+      "cargo_manifest_git_blob_sha1": "b4d83ae7b6473ea017a91800f995d5b095463cd0",
+      "license_files": [
+        {
+          "repository_relative_path": "LICENSE",
+          "git_blob_sha1": "cd496ba72eb37e83a44958358d1f89a8a28cbc15"
+        }
+      ]
+    },
+    {
+      "name": "azul-core",
+      "version": "0.0.21",
+      "license_expression": "MIT",
+      "cargo_lock_checksum": "0899237585a45f77232fc502ee7344a4e91e10f1e7170991085ad88030d2cce4",
+      "source_repository_slug": "fschutt/azul",
+      "published_repository_url": "https://github.com/maps4print/azul",
+      "repository_identity_note": "GitHub API resolves maps4print/azul to the canonical full name fschutt/azul.",
+      "commit": "f196d6270403bd33d348d681180bd261ede88b1e",
+      "path_in_vcs": "core",
+      "cargo_manifest_path": "core/Cargo.toml",
+      "cargo_manifest_git_blob_sha1": "0b356f863ee768f01c7517c5ff543f55b72530bd",
+      "license_files": [
+        {
+          "repository_relative_path": "LICENSE",
+          "git_blob_sha1": "d626c522fb951279814da1994efa069607d3a870"
+        }
+      ]
+    },
+    {
+      "name": "azul-css",
+      "version": "0.0.21",
+      "license_expression": "MIT",
+      "cargo_lock_checksum": "706aaffc674fff214a056cc6d9d5ab1645672833a6f2a5302408f66787189e38",
+      "source_repository_slug": "fschutt/azul",
+      "published_repository_url": "https://github.com/maps4print/azul",
+      "repository_identity_note": "GitHub API resolves maps4print/azul to the canonical full name fschutt/azul.",
+      "commit": "f196d6270403bd33d348d681180bd261ede88b1e",
+      "path_in_vcs": "css",
+      "cargo_manifest_path": "css/Cargo.toml",
+      "cargo_manifest_git_blob_sha1": "23e1440b6247a7bdb5cceaeb65e35387f8c3c485",
+      "license_files": [
+        {
+          "repository_relative_path": "LICENSE",
+          "git_blob_sha1": "d626c522fb951279814da1994efa069607d3a870"
+        }
+      ]
+    },
+    {
+      "name": "azul-layout",
+      "version": "0.0.21",
+      "license_expression": "MIT",
+      "cargo_lock_checksum": "374eca03b71dd269535d1a2905bc5c8b569f8a9c16a13d1741672ce5384b95da",
+      "source_repository_slug": "fschutt/azul",
+      "published_repository_url": "https://github.com/maps4print/azul",
+      "repository_identity_note": "GitHub API resolves maps4print/azul to the canonical full name fschutt/azul.",
+      "commit": "f196d6270403bd33d348d681180bd261ede88b1e",
+      "path_in_vcs": "layout",
+      "cargo_manifest_path": "layout/Cargo.toml",
+      "cargo_manifest_git_blob_sha1": "1b184d51e02115dc476d86d9769be92204ca6a84",
+      "license_files": [
+        {
+          "repository_relative_path": "LICENSE",
+          "git_blob_sha1": "d626c522fb951279814da1994efa069607d3a870"
+        }
+      ]
+    },
+    {
+      "name": "pathfinder_simd",
+      "version": "0.5.7",
+      "license_expression": "MIT OR Apache-2.0",
+      "cargo_lock_checksum": "866282e66a5609f51217181eecb81cf4f2bf78c79d41b662f9cf711e0fcb60ff",
+      "source_repository_slug": "servo/pathfinder",
+      "published_repository_url": "https://github.com/servo/pathfinder",
+      "commit": "c1baff34ca00e0fa77d9f5ca015dbbdc0b5268c0",
+      "path_in_vcs": "simd",
+      "cargo_manifest_path": "simd/Cargo.toml",
+      "cargo_manifest_git_blob_sha1": "78f8c1242140f6601b94c04e396c94783bf6653e",
+      "license_files": [
+        {
+          "repository_relative_path": "LICENSE-APACHE",
+          "git_blob_sha1": "16fe87b06e802f094b3fbb0894b137bca2b16ef1"
+        },
+        {
+          "repository_relative_path": "LICENSE-MIT",
+          "git_blob_sha1": "25597d5838fa4cd7ff5c3c2bb1d1b4c3731eda7f"
+        }
+      ]
+    },
+    {
+      "name": "taffy",
+      "version": "0.10.1",
+      "license_expression": "MIT",
+      "cargo_lock_checksum": "aea22054047c16c3f34d3ac473a2170be1424b1115b2a3adcf28cfb067c88859",
+      "source_repository_slug": "DioxusLabs/taffy",
+      "published_repository_url": "https://github.com/DioxusLabs/taffy",
+      "commit": "639f0acdd20f914f847abffbeaa903d66cae4882",
+      "path_in_vcs": "",
+      "cargo_manifest_path": "Cargo.toml",
+      "cargo_manifest_git_blob_sha1": "7b817610fc8640e92e4bd49d7ab2a61ef15269e6",
+      "license_files": [
+        {
+          "repository_relative_path": "LICENSE.md",
+          "git_blob_sha1": "d45edd34912e6f6339bdce580c0c6c0300c4f6f6"
+        }
+      ]
+    }
+  ]
+}

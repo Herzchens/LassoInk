@@ -1,0 +1,230 @@
+name: Signed Windows preview artifact
+
+on:
+  push:
+    tags:
+      - 'lassoink-windows-preview-v*'
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+jobs:
+  verify-preview-tag-and-ci:
+    name: Verify signed owner tag and exact PR/main CI evidence
+    if: github.repository == 'Herzchens/LassoInk' && github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      tag_name: ${{ steps.verify.outputs.tag_name }}
+      tag_object_sha: ${{ steps.verify.outputs.tag_object_sha }}
+      tagger_name: ${{ steps.verify.outputs.tagger_name }}
+      tagger_email: ${{ steps.verify.outputs.tagger_email }}
+      tag_signing_key_fingerprint: ${{ steps.verify_ssh_signature.outputs.fingerprint }}
+      target_sha: ${{ steps.verify.outputs.target_sha }}
+      pr_number: ${{ steps.verify.outputs.pr_number }}
+      pr_merge_sha: ${{ steps.verify.outputs.pr_merge_sha }}
+      pr_head_sha: ${{ steps.verify.outputs.pr_head_sha }}
+      pr_run_id: ${{ steps.verify.outputs.pr_run_id }}
+      main_run_id: ${{ steps.verify.outputs.main_run_id }}
+    steps:
+      - name: Check out current main verification scripts without persisted credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Herzchens/LassoInk
+          ref: refs/heads/main
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify GitHub-verified annotated tag, owner identity, current main and exact CI gates
+        id: verify
+        shell: pwsh
+        env:
+          EXPECTED_REPOSITORY: ${{ github.repository }}
+          EXPECTED_REF_TYPE: ${{ github.ref_type }}
+          EXPECTED_REF_NAME: ${{ github.ref_name }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: .\scripts\windows_preview_release_verify_tag_and_ci.ps1
+
+      - name: Check out the exact annotated tag without persisted credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the exact approved SSH signing fingerprint with git verify-tag
+        id: verify_ssh_signature
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EXPECTED_TAG_NAME: ${{ steps.verify.outputs.tag_name }}
+          EXPECTED_TAG_OBJECT_SHA: ${{ steps.verify.outputs.tag_object_sha }}
+          EXPECTED_TAG_TARGET_SHA: ${{ steps.verify.outputs.target_sha }}
+          EXPECTED_SIGNER_EMAIL: ${{ steps.verify.outputs.tagger_email }}
+          EXPECTED_SIGNING_FINGERPRINT: 'SHA256:20kPITIYb5mzSR9B3stmLoprDRmEGCUFgN0m8BNrJSc'
+        run: .\scripts\windows_preview_release_verify_signature.ps1
+
+  build-and-upload-one-preview-artifact:
+    name: Rebuild audited preview ZIP from verified tag commit
+    needs: verify-preview-tag-and-ci
+    runs-on: windows-2025
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      EXPECTED_HEAD_SHA: ${{ needs.verify-preview-tag-and-ci.outputs.target_sha }}
+      PREVIEW_TAG_NAME: ${{ needs.verify-preview-tag-and-ci.outputs.tag_name }}
+      PREVIEW_TAG_OBJECT_SHA: ${{ needs.verify-preview-tag-and-ci.outputs.tag_object_sha }}
+      PREVIEW_TAGGER_NAME: ${{ needs.verify-preview-tag-and-ci.outputs.tagger_name }}
+      PREVIEW_TAGGER_EMAIL: ${{ needs.verify-preview-tag-and-ci.outputs.tagger_email }}
+      PREVIEW_TAG_SIGNING_FINGERPRINT: ${{ needs.verify-preview-tag-and-ci.outputs.tag_signing_key_fingerprint }}
+      PREVIEW_PR_NUMBER: ${{ needs.verify-preview-tag-and-ci.outputs.pr_number }}
+      PREVIEW_PR_MERGE_SHA: ${{ needs.verify-preview-tag-and-ci.outputs.pr_merge_sha }}
+      PREVIEW_PR_HEAD_SHA: ${{ needs.verify-preview-tag-and-ci.outputs.pr_head_sha }}
+      PREVIEW_PR_RUN_ID: ${{ needs.verify-preview-tag-and-ci.outputs.pr_run_id }}
+      PREVIEW_MAIN_RUN_ID: ${{ needs.verify-preview-tag-and-ci.outputs.main_run_id }}
+    steps:
+      - name: Check out exact signed-tag target commit without persisted credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ needs.verify-preview-tag-and-ci.outputs.target_sha }}
+          persist-credentials: false
+
+      - name: Verify exact checked-out tag target
+        shell: pwsh
+        run: |
+          $actual = (git rev-parse HEAD).Trim()
+          if ($actual -cne $env:EXPECTED_HEAD_SHA) { throw 'The package checkout differs from the verified signed-tag target.' }
+          if (@(git status --porcelain --untracked-files=normal).Count -ne 0) { throw 'The signed-tag checkout must be clean.' }
+
+      - name: Set up pinned Python x64
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.13.17'
+          architecture: x64
+          check-latest: false
+
+      - name: Prepare isolated runner-temp build roots
+        id: prepare
+        shell: pwsh
+        run: |
+          $runnerTemp = [System.IO.Path]::GetFullPath($env:RUNNER_TEMP)
+          $previewRoot = [System.IO.Path]::GetFullPath((Join-Path $runnerTemp 'lassoink-windows-preview-package'))
+          if ([System.IO.Path]::GetDirectoryName($previewRoot) -cne $runnerTemp) { throw 'Preview package root must stay directly under RUNNER_TEMP.' }
+          if (Test-Path -LiteralPath $previewRoot) { throw 'Preview package root must be fresh.' }
+          New-Item -ItemType Directory -Path $previewRoot | Out-Null
+          $ownerToken = "$($env:GITHUB_RUN_ID):$($env:GITHUB_RUN_ATTEMPT)"
+          $ownerMarker = Join-Path $previewRoot '.preview-package-owner'
+          [System.IO.File]::WriteAllText($ownerMarker, $ownerToken, [System.Text.UTF8Encoding]::new($false))
+          Add-Content -Path $env:GITHUB_OUTPUT -Value 'preview_package_owned=true'
+          foreach ($name in @('cargo-home', 'rustup-home', 'cargo-target')) {
+            New-Item -ItemType Directory -Path (Join-Path $previewRoot $name) | Out-Null
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "CARGO_HOME=$(Join-Path $previewRoot 'cargo-home')"
+          Add-Content -Path $env:GITHUB_ENV -Value "RUSTUP_HOME=$(Join-Path $previewRoot 'rustup-home')"
+          Add-Content -Path $env:GITHUB_ENV -Value "CARGO_TARGET_DIR=$(Join-Path $previewRoot 'cargo-target')"
+
+      - name: Install pinned Rust toolchain and standard-library source licenses
+        shell: pwsh
+        run: rustup toolchain install 1.100.0 --profile minimal --component rust-src --component rust-docs --target x86_64-pc-windows-msvc
+
+      - name: Write verified release-gate evidence under RUNNER_TEMP
+        shell: pwsh
+        run: |
+          $runnerTemp = [System.IO.Path]::GetFullPath($env:RUNNER_TEMP)
+          $previewRoot = [System.IO.Path]::GetFullPath((Join-Path $runnerTemp 'lassoink-windows-preview-package'))
+          if ([System.IO.Path]::GetDirectoryName($previewRoot) -cne $runnerTemp) { throw 'Release evidence escaped RUNNER_TEMP.' }
+          $prJobs = @(
+            'Verify M5/M6 benchmark harness and default tests on Windows x64',
+            'Guarded Windows and provider subprocess tests',
+            'Test stdlib Raster worker protocol helpers',
+            'Guarded SenOCR CPU compatibility and M4 Raster worker E2E',
+            'Production DOCX/PDF export and renderer verification',
+            'Hosted synthetic project storage capacity and recovery proof',
+            'Verify production HTML file URL preview in Edge',
+            'Build and audit experimental Windows preview package'
+          )
+          $mainJobs = @(
+            'Verify M5/M6 benchmark harness and default tests on Windows x64',
+            'Guarded Windows and provider subprocess tests',
+            'Test stdlib Raster worker protocol helpers'
+          )
+          $evidence = [ordered]@{
+            schema_version = 1
+            tag_name = $env:PREVIEW_TAG_NAME
+            tag_object_sha = $env:PREVIEW_TAG_OBJECT_SHA
+            tag_signature_verified = $true
+            tag_verification_reason = 'valid'
+            tag_signing_key_fingerprint = $env:PREVIEW_TAG_SIGNING_FINGERPRINT
+            tagger_name = $env:PREVIEW_TAGGER_NAME
+            tagger_email = $env:PREVIEW_TAGGER_EMAIL
+            target_commit = $env:EXPECTED_HEAD_SHA
+            current_main_commit = $env:EXPECTED_HEAD_SHA
+            merged_pr_number = [int]$env:PREVIEW_PR_NUMBER
+            merged_pr_merge_commit_sha = $env:PREVIEW_PR_MERGE_SHA
+            merged_pr_head_sha = $env:PREVIEW_PR_HEAD_SHA
+            pull_request_ci_run_id = [long]$env:PREVIEW_PR_RUN_ID
+            pull_request_ci_conclusion = 'success'
+            pull_request_successful_jobs = $prJobs
+            main_ci_run_id = [long]$env:PREVIEW_MAIN_RUN_ID
+            main_ci_conclusion = 'success'
+            main_successful_jobs = $mainJobs
+          }
+          $evidencePath = Join-Path $previewRoot 'release-gate-evidence.json'
+          $json = ConvertTo-Json -InputObject $evidence -Depth 8
+          [System.IO.File]::WriteAllText($evidencePath, $json, [System.Text.UTF8Encoding]::new($false))
+
+      - name: Build, audit and smoke the exact signed-tag preview ZIP
+        shell: pwsh
+        run: |
+          $python = (Get-Command python.exe -ErrorAction Stop).Source
+          $evidencePath = Join-Path ([System.IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP 'lassoink-windows-preview-package'))) 'release-gate-evidence.json'
+          & .\scripts\build_windows_preview_package.ps1 -ExpectedHeadSha $env:EXPECTED_HEAD_SHA -PythonExe $python -ReleaseEvidencePath $evidencePath
+
+      - name: Recheck signed tag object and main target before artifact upload
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          $headers = @{
+            Authorization = "Bearer $env:GITHUB_TOKEN"
+            Accept = 'application/vnd.github+json'
+            'X-GitHub-Api-Version' = '2022-11-28'
+          }
+          $tagRef = Invoke-RestMethod -Method Get -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/git/ref/tags/$env:PREVIEW_TAG_NAME" -Headers $headers
+          if ($tagRef.object.type -cne 'tag' -or $tagRef.object.sha -cne $env:PREVIEW_TAG_OBJECT_SHA) { throw 'The verified signed tag ref changed during packaging.' }
+          $mainRef = Invoke-RestMethod -Method Get -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/git/ref/heads/main" -Headers $headers
+          if ($mainRef.object.sha -cne $env:EXPECTED_HEAD_SHA) { throw 'main advanced away from the verified tag target during packaging.' }
+
+      - name: Upload exactly one tag-named Actions artifact with ZIP and manifest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ needs.verify-preview-tag-and-ci.outputs.tag_name }}
+          path: |
+            ${{ runner.temp }}\lassoink-windows-preview-package\LassoInk-Windows-x64-Preview.zip
+            ${{ runner.temp }}\lassoink-windows-preview-package\windows-preview-package-manifest.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Remove only this run's owned preview package and toolchains
+        if: always() && steps.prepare.outputs.preview_package_owned == 'true'
+        shell: pwsh
+        env:
+          PREVIEW_PACKAGE_OWNER_TOKEN: ${{ github.run_id }}:${{ github.run_attempt }}
+        run: |
+          $runnerTemp = [System.IO.Path]::GetFullPath($env:RUNNER_TEMP)
+          $previewRoot = [System.IO.Path]::GetFullPath((Join-Path $runnerTemp 'lassoink-windows-preview-package'))
+          if ([System.IO.Path]::GetDirectoryName($previewRoot) -cne $runnerTemp) { throw 'Preview cleanup escaped RUNNER_TEMP.' }
+          $ownerMarker = Join-Path $previewRoot '.preview-package-owner'
+          if (-not (Test-Path -LiteralPath $ownerMarker -PathType Leaf)) { throw 'The run-owned preview marker is missing; refusing cleanup.' }
+          $ownerToken = [System.IO.File]::ReadAllText($ownerMarker)
+          if ($ownerToken -cne $env:PREVIEW_PACKAGE_OWNER_TOKEN) { throw 'Preview cleanup marker does not belong to this workflow run.' }
+          Remove-Item -LiteralPath $previewRoot -Recurse -Force
